@@ -9,6 +9,9 @@ import type {
   DeviceRecord,
   DeviceRole,
   GoalQuestionContext,
+  GoalProposal,
+  GoalProposalDocument,
+  GoalProposalResult,
   GoalListItem,
   GoalStatus,
   GoalView,
@@ -86,6 +89,7 @@ export interface CompleteRunInput {
   status: Exclude<RunStatus, 'queued' | 'running'>
   resultText?: string | null
   error?: string | null
+  proposal?: GoalProposalDocument
 }
 
 export interface CloudStoreApi {
@@ -114,13 +118,16 @@ export interface CloudStoreApi {
    * - 同时把会话 updatedAt 推到 now。
    */
   appendUserMessage(input: InsertMessageInput): MessageWithRun
-  /** 读取某次运行实际绑定的目标快照；普通聊天返回 null。 */
+  appendGoalProposalMessage(input: InsertMessageInput): MessageWithRun
+  /** Reads the bound goal snapshot when present. */
   goalContextForRun(runId: string): GoalQuestionContext | null
+  getGoalProposalForRun(runId: string): GoalProposal | null
+  commandGoalProposal(id: string, input: { deviceId: string; commandId: string; action: 'apply' | 'dismiss' }): CommandResult<GoalProposalResult> | null
 
   // --- 运行 ---
   getRun(id: string): RunRecord | null
   /** Take the earliest eligible queued run. Old workers cannot lease goal runs. */
-  leaseRun(input: { leaseMs: number; goalQuestionsVersion?: number }): RunLease | null
+  leaseRun(input: { leaseMs: number; goalQuestionsVersion?: number; goalProposalsVersion?: number }): RunLease | null
   /** 校验 leaseToken；成功后按 status 落终态并写 resultText/error。租约失效返回 null。 */
   completeRun(id: string, leaseToken: string, input: CompleteRunInput): RunRecord | null
   /** 取消 queued 或 running 的运行；已终态返回原记录（幂等）。 */

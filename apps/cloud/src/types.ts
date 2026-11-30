@@ -53,6 +53,8 @@ export interface RunRecord {
   error: string | null
   /** Optional for decoding runs created by an older server/cache. */
   goalId?: string | null
+  /** Explicit durable proposal intent; absent/null remains ordinary chat or goal question. */
+  kind?: 'goal_proposal' | null
 }
 
 export interface RunLease {
@@ -156,6 +158,42 @@ export interface GoalQuestionContext {
     reasons: string[]
   }
 }
+
+export interface GoalProposalFields {
+  title: string
+  description: string | null
+  successCriteria: string | null
+  targetDate: string | null
+}
+
+export type GoalProposalTask =
+  | { action: 'create'; title: string; description: string | null; dueDate: string | null }
+  | { action: 'update'; taskId: string; title: string; description: string | null; dueDate: string | null }
+
+export interface GoalProposalDocument {
+  summary: string
+  goal: GoalProposalFields | null
+  tasks: GoalProposalTask[]
+}
+
+export interface GoalProposal {
+  id: string
+  runId: string
+  conversationId: string
+  goalId: string | null
+  baseViewRevision: number | null
+  document: GoalProposalDocument
+  status: 'pending' | 'applied' | 'dismissed'
+  appliedGoalId: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface GoalProposalResult {
+  proposal: GoalProposal
+  goalView: GoalView | null
+}
+
 
 export interface CommandResult<T> {
   value: T

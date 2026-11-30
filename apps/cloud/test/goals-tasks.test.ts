@@ -20,30 +20,33 @@ function storeFixture(t: import('node:test').TestContext) {
   }
 }
 
-test('invalid goal-question flags fail startup before creating a database or listener', t => {
+test('invalid goal-question and goal-proposal flags fail startup before creating a database or listener', t => {
   const directory = mkdtempSync(join(import.meta.dirname, '.goal-flag-test-'))
   t.after(() => {
     assert.equal(dirname(directory), import.meta.dirname)
     assert.ok(basename(directory).startsWith('.goal-flag-test-'))
     rmSync(directory, { recursive: true, force: true })
   })
-  for (const flag of ['', 'true', 'false', '2', ' 1', '01']) {
-    const dbPath = join(directory, 'must-not-exist.sqlite')
-    const result = spawnSync(process.execPath, ['src/main.ts'], {
-      cwd: join(import.meta.dirname, '..'),
-      encoding: 'utf8', timeout: 5_000,
-      env: {
-        ...process.env,
-        'V2_ADMIN_SECRET': 'test-only-startup-secret',
-        POS_GOAL_QUESTIONS_ENABLED: flag, DB_PATH: dbPath, PORT: '0',
-      },
-    })
-    assert.ifError(result.error)
-    assert.equal(result.signal, null)
-    assert.equal(result.status, 1, `invalid flag ${JSON.stringify(flag)} must fail`)
-    assert.match(result.stderr, /POS_GOAL_QUESTIONS_ENABLED must be 0 or 1/)
-    assert.ok(!result.stdout.includes('listening on port'))
-    assert.equal(existsSync(dbPath), false)
+  for (const name of ['POS_GOAL_QUESTIONS_ENABLED', 'POS_GOAL_PROPOSALS_ENABLED']) {
+    for (const flag of ['', 'true', 'false', '2', ' 1', '01']) {
+      const dbPath = join(directory, 'must-not-exist.sqlite')
+      const result = spawnSync(process.execPath, ['src/main.ts'], {
+        cwd: join(import.meta.dirname, '..'),
+        encoding: 'utf8', timeout: 5_000,
+        env: {
+          ...process.env,
+          'V2_ADMIN_SECRET': 'test-only-startup-secret',
+          POS_GOAL_QUESTIONS_ENABLED: '0', POS_GOAL_PROPOSALS_ENABLED: '0',
+          [name]: flag, DB_PATH: dbPath, PORT: '0',
+        },
+      })
+      assert.ifError(result.error)
+      assert.equal(result.signal, null)
+      assert.equal(result.status, 1, `invalid ${name} ${JSON.stringify(flag)} must fail`)
+      assert.ok(result.stderr.includes(`${name} must be 0 or 1`))
+      assert.ok(!result.stdout.includes('listening on port'))
+      assert.equal(existsSync(dbPath), false)
+    }
   }
 })
 
@@ -337,7 +340,7 @@ test('goal/task HTTP routes expose stable envelopes, enforce client writes and r
   }
   const client = await pair('client')
   const agent = await pair('agent')
-  assert.deepEqual((await call('/v2/capabilities', client)).json, { goalsTasksVersion: 1, goalQuestionsVersion: 1 })
+  assert.deepEqual((await call('/v2/capabilities', client)).json, { goalsTasksVersion: 1, goalQuestionsVersion: 1, goalProposalsVersion: 0 })
   const denied = await call('/v2/goals', agent, { commandId: 'agent-cmd', title: 'denied' })
   assert.equal(denied.status, 403)
 

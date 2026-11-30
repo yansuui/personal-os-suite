@@ -131,16 +131,7 @@ public struct URLSessionPOSAPI: POSAPI, Sendable {
     public func goal(_ session: AuthSession, goalID: String) async throws -> GoalDetail {
         let request = try authorizedRequest(method: "GET", path: goalPath(goalID), session: session)
         let detail = try decode(GoalViewEnvelope.self, from: await send(request)).goalView
-        guard detail.goal.id == goalID, detail.goal.revision >= 1, detail.viewRevision >= 1,
-              Set(detail.tasks.map(\.id)).count == detail.tasks.count,
-              detail.tasks.allSatisfy({ $0.goalId == goalID && $0.revision >= 1 && isResourceID($0.id) }),
-              detail.summary.completedTasks == detail.tasks.filter({ $0.status == .completed }).count,
-              detail.summary.blockedTasks == detail.tasks.filter({ $0.status == .blocked }).count,
-              detail.summary.canceledTasks == detail.tasks.filter({ $0.status == .canceled }).count,
-              detail.summary.activeTasks == detail.tasks.filter({ $0.status != .canceled }).count,
-              detail.summary.completionPercent.map({ (0...100).contains($0) }) ?? true else {
-            throw POSAPIError.decoding("目标详情与任务汇总不匹配")
-        }
+        try validateGoalDetail(detail, expectedID: goalID)
         return detail
     }
 
@@ -241,6 +232,63 @@ public struct URLSessionPOSAPI: POSAPI, Sendable {
                       item.progressEntries.allSatisfy { $0.taskId == item.task.id }
               }) else { throw POSAPIError.decoding("回答依据与本次运行不匹配") }
         return context
+    }
+
+    public func generateGoalProposal(_ session: AuthSession, conversationID: String, _ request: GoalProposalRequest) async throws -> SendMessageAck {
+        _ = try messagesPath(conversationID)
+        try validateCommandID(request.clientRequestId)
+        if let goalID = request.goalId { _ = try goalPath(goalID) }
+        guard !request.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw POSAPIError.decoding("草案请求缺少正文")
+        }
+        let urlRequest = try authorizedRequest(method: "POST", path: "v2/conversations/\(conversationID)/goal-proposals",
+            session: session, body: encode(request))
+        let ack = try decode(SendMessageAck.self, from: await send(urlRequest))
+        guard ack.message.conversationID == conversationID,
+              ack.message.clientRequestID == request.clientRequestId,
+              ack.message.role == "user", ack.message.text == request.text,
+              ack.run.conversationId == conversationID, ack.run.messageId == ack.message.id,
+              ack.run.goalId == request.goalId, ack.run.kind == "goal_proposal" else {
+            throw POSAPIError.decoding("草案运行回执与原请求意图不匹配")
+        }
+        _ = try runsPath(ack.run.id)
+        try validate(ack.run, expectedID: ack.run.id)
+        return ack
+    }
+
+    public func goalProposal(_ session: AuthSession, runID: String) async throws -> GoalProposal? {
+        let request = try authorizedRequest(method: "GET", path: runsPath(runID) + "/goal-proposal", session: session)
+        guard let proposal = try decode(GoalProposalEnvelope.self, from: await send(request)).proposal else { return nil }
+        guard proposal.runId == runID else { throw POSAPIError.decoding("变更草案与运行不匹配") }
+        return proposal
+    }
+
+    public func commandGoalProposal(_ session: AuthSession, proposalID: String, _ command: GoalProposalCommand) async throws -> GoalProposalCommandResult {
+        _ = try goalPath(proposalID)
+        try validateCommandID(command.commandId)
+        let request = try authorizedRequest(method: "POST", path: "v2/goal-proposals/\(proposalID)/commands",
+            session: session, body: encode(command))
+        let result = try decode(GoalProposalCommandResult.self, from: await send(request))
+        guard result.proposal.id == proposalID,
+              result.proposal.status == (command.action == .apply ? .applied : .dismissed),
+              command.action != .apply || result.goalView?.goal.id == result.proposal.appliedGoalId else {
+            throw POSAPIError.decoding("草案命令回执与原操作不匹配")
+        }
+        if let detail = result.goalView { try validateGoalDetail(detail, expectedID: detail.goal.id) }
+        return result
+    }
+
+    private func validateGoalDetail(_ detail: GoalDetail, expectedID goalID: String) throws {
+        guard detail.goal.id == goalID, isResourceID(goalID), detail.goal.revision >= 1, detail.viewRevision >= 1,
+              detail.tasks.count <= 100, Set(detail.tasks.map(\.id)).count == detail.tasks.count,
+              detail.tasks.allSatisfy({ $0.goalId == goalID && $0.revision >= 1 && isResourceID($0.id) }),
+              detail.summary.completedTasks == detail.tasks.filter({ $0.status == .completed }).count,
+              detail.summary.blockedTasks == detail.tasks.filter({ $0.status == .blocked }).count,
+              detail.summary.canceledTasks == detail.tasks.filter({ $0.status == .canceled }).count,
+              detail.summary.activeTasks == detail.tasks.filter({ $0.status != .canceled }).count,
+              detail.summary.completionPercent.map({ (0...100).contains($0) }) ?? true else {
+            throw POSAPIError.decoding("目标详情与任务汇总不匹配")
+        }
     }
 
     private func goalPath(_ goalID: String) throws -> String {
@@ -355,6 +403,7 @@ public struct URLSessionPOSAPI: POSAPI, Sendable {
     }
 }
 
+private struct GoalProposalEnvelope: Decodable { let proposal: GoalProposal? }
 private struct GoalContextEnvelope: Decodable { let goalContext: GoalQuestionContext? }
 private struct GoalsEnvelope: Decodable { let goals: [Goal]; let nextCursor: Int? }
 private struct GoalEnvelope: Decodable { let goal: Goal }

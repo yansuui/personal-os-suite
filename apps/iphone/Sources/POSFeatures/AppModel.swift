@@ -42,6 +42,11 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var loadingGoalTaskIDs: Set<String> = []
     @Published public private(set) var goalsLastSyncedAt: String?
     @Published public private(set) var goalsOnline = false
+    @Published public private(set) var goalProposals: [String: GoalProposal] = [:]
+    @Published public private(set) var proposalCommands: [String: PendingGoalProposalCommand] = [:]
+    @Published public private(set) var goalProposalErrors: [String: String] = [:]
+    @Published public private(set) var loadingGoalProposalIDs: Set<String> = []
+    @Published public private(set) var savingGoalProposalIDs: Set<String> = []
     @Published public var selectedTab = 0
 
     // 仅让未展示的旧页面继续编译。v2 不读取或显示旧任务/上下文。
@@ -111,6 +116,12 @@ public final class AppModel: ObservableObject {
     public var cacheIdentityKey: String { "\(serverURL.absoluteString)|\(session?.device.id ?? "")" }
     public var associatedGoalID: String? { selectedConversationID.flatMap { conversationGoalIDs[$0] } }
     public var supportsGoalQuestions: Bool { goalsCapabilities?.supportsGoalQuestions == true }
+    public var supportsGoalProposals: Bool { goalsCapabilities?.supportsGoalProposals == true }
+    public var supportsGoalAssociation: Bool { supportsGoalQuestions || supportsGoalProposals }
+    public var canGenerateGoalProposal: Bool {
+        phase.isReady && hasValidatedServer && connection.isOnline && supportsGoalProposals && !isSending
+            && (associatedGoalID == nil || associatedGoal?.status == .active)
+    }
     public var associatedGoal: Goal? {
         guard let conversationID = selectedConversationID, let goalID = conversationGoalIDs[conversationID] else { return nil }
         return goals.first { $0.id == goalID } ?? goalDetails[goalID]?.goal
@@ -233,6 +244,11 @@ public final class AppModel: ObservableObject {
         goalDrafts = [:]
         goalDraftStorageError = nil
         goalContexts = [:]
+        goalProposals = [:]
+        proposalCommands = [:]
+        goalProposalErrors = [:]
+        loadingGoalProposalIDs = []
+        savingGoalProposalIDs = []
         goalsLastSyncedAt = nil
         goalsTabActive = false
         visibleGoalID = nil
@@ -381,6 +397,22 @@ public final class AppModel: ObservableObject {
         await sendPending(pending)
     }
 
+    /// 草案生成是显式发送意图；原文字、关联目标和请求键在首次落盘时冻结。
+    public func sendGoalProposal(_ text: String) async {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, canGenerateGoalProposal else { return }
+        guard let id = selectedConversationID else { notice = "请先创建或选择会话"; draft = text; return }
+        let pending = PendingMessage(conversationID: id, text: text, createdAt: POSDate.isoString(Date()),
+            goalID: conversationGoalIDs[id], kind: "goal_proposal")
+        pendingMessages.append(pending)
+        guard persistSnapshot() else {
+            pendingMessages.removeAll { $0.id == pending.id }
+            draft = text
+            return
+        }
+        await sendPending(pending)
+    }
+
     public func retryPending(_ pending: PendingMessage) async {
         guard pendingMessages.contains(where: { $0.id == pending.id }) else { return }
         await sendPending(pending)
@@ -392,10 +424,19 @@ public final class AppModel: ObservableObject {
         let generation = identityGeneration
         isSending = true
         defer { if generation == identityGeneration { isSending = false } }
-        if pending.goalID != nil {
+        if pending.kind != nil && pending.kind != "goal_proposal" {
+            notice = "原消息的发送类型无法识别，已保留且未发送。"
+            return
+        }
+        if pending.kind == "goal_proposal" || pending.goalID != nil {
             if goalsCapabilities == nil { await refreshGoals() }
             guard generation == identityGeneration else { return }
-            guard supportsGoalQuestions else {
+            if pending.kind == "goal_proposal" {
+                guard supportsGoalProposals else {
+                    notice = "当前服务器未启用变更草案；已保留原消息和意图，可在能力恢复后重试。"
+                    return
+                }
+            } else if !supportsGoalQuestions {
                 notice = "当前服务器未启用目标问答；已保留原目标与待发消息，恢复能力后可重试"
                 return
             }
@@ -403,13 +444,20 @@ public final class AppModel: ObservableObject {
         for attempt in 0..<2 {
             do {
                 let ack: SendMessageAck
-                if let goalID = pending.goalID {
+                if pending.kind == "goal_proposal" {
+                    ack = try await api.generateGoalProposal(session, conversationID: pending.conversationID,
+                        GoalProposalRequest(clientRequestId: pending.clientRequestID, text: pending.text, goalId: pending.goalID))
+                } else if let goalID = pending.goalID {
                     ack = try await api.askGoal(session, goalID: goalID, GoalQuestionRequest(
                         conversationID: pending.conversationID, clientRequestID: pending.clientRequestID, text: pending.text))
                 } else {
                     ack = try await api.sendMessage(session, conversationID: pending.conversationID, pending.request)
                 }
                 guard generation == identityGeneration else { return }
+                // 确认回执仍对应最初的意图，避免把草案恢复成普通聊天。
+                guard ack.run.kind == pending.kind, ack.run.goalId == pending.goalID else {
+                    throw POSAPIError.decoding("运行回执与原消息意图不匹配")
+                }
                 // 同时保存消息和运行回执，保留确认丢失时恢复运行所需的原键。
                 try recordRun(ack.run)
                 apply([ack.message], to: pending.conversationID)
@@ -454,6 +502,11 @@ public final class AppModel: ObservableObject {
                 guard !Task.isCancelled, identity == identityGeneration, generation == runPollingGeneration,
                       selectedConversationID == conversationID, isApplicationActive else { return }
                 try recordRun(run, expected: record)
+                if run.kind == "goal_proposal", run.status == "completed" {
+                    await loadGoalProposal(run.id)
+                    guard !Task.isCancelled, identity == identityGeneration, generation == runPollingGeneration,
+                          selectedConversationID == conversationID, isApplicationActive else { return }
+                }
             } catch {
                 guard !Task.isCancelled, identity == identityGeneration, generation == runPollingGeneration,
                       selectedConversationID == conversationID, isApplicationActive else { return }
@@ -496,19 +549,20 @@ public final class AppModel: ObservableObject {
     }
 
     private func recordRun(_ run: Run, expected: RunRecord? = nil) throws {
-        guard let status = RunStatus(rawValue: run.status),
-              expected == nil || (run.id == expected?.runID && run.conversationId == expected?.conversationID && run.messageId == expected?.messageID) else {
+        guard let status = RunStatus(rawValue: run.status), run.kind == nil || run.kind == "goal_proposal",
+              expected == nil || (run.id == expected?.runID && run.conversationId == expected?.conversationID
+                && run.messageId == expected?.messageID && run.kind == expected?.kind) else {
             throw POSAPIError.decoding("运行响应与会话或状态不匹配")
         }
         if let index = runRecords.firstIndex(where: { $0.id == run.id }) {
-            guard runRecords[index].conversationID == run.conversationId, runRecords[index].messageID == run.messageId else {
+            guard runRecords[index].conversationID == run.conversationId, runRecords[index].messageID == run.messageId,
+                  runRecords[index].kind == run.kind else {
                 throw POSAPIError.decoding("运行响应与已保存的消息不匹配")
             }
-            guard runRecords[index].goalID == nil || runRecords[index].goalID == run.goalId else {
+            guard runRecords[index].goalID == run.goalId else {
                 throw POSAPIError.decoding("运行的目标关联与原回执不匹配")
             }
             // 取消与轮询可并发，终态不能被迟到的 running/queued 响应覆盖。
-            if let goalID = run.goalId { runRecords[index].goalID = goalID }
             guard !runRecords[index].status.isTerminal else { return }
             runRecords[index].status = status
             runRecords[index].serverError = run.error
@@ -516,7 +570,7 @@ public final class AppModel: ObservableObject {
             if status.isTerminal { runRecords[index].cancellationError = nil }
         } else {
             runRecords.append(RunRecord(runID: run.id, conversationID: run.conversationId,
-                messageID: run.messageId, status: status, serverError: run.error, goalID: run.goalId))
+                messageID: run.messageId, status: status, serverError: run.error, goalID: run.goalId, kind: run.kind))
         }
     }
 
@@ -541,6 +595,161 @@ public final class AppModel: ObservableObject {
         runPollingGeneration += 1
         runPollingTask?.cancel()
         runPollingTask = nil
+    }
+
+    // MARK: - 显式生成、预览与确认目标变更草案
+
+    public func proposalIsStale(_ proposal: GoalProposal) -> Bool {
+        guard let goalID = proposal.goalId, let base = proposal.baseViewRevision else { return false }
+        if let latest = goalDetails[goalID], latest.viewRevision > base { return true }
+        if let latest = goals.first(where: { $0.id == goalID }) {
+            if latest.status != .active { return true }
+            if let revision = latest.viewRevision, revision > base { return true }
+        }
+        return false
+    }
+
+    public func canConfirmGoalProposal(_ proposal: GoalProposal) -> Bool {
+        guard phase.isReady, hasValidatedServer, connection.isOnline, supportsGoalProposals,
+              proposal.status == .pending, !savingGoalProposalIDs.contains(proposal.id),
+              !proposalIsStale(proposal), proposalCommands[proposal.id] == nil else { return false }
+        guard let goalID = proposal.goalId else { return true }
+        guard let context = goalContexts[proposal.runId], context.runId == proposal.runId,
+              context.goalId == goalID, context.goal.id == goalID,
+              context.viewRevision == proposal.baseViewRevision else { return false }
+        let truncated = Set(context.omissions.truncatedFields)
+        if proposal.document.goal != nil,
+           ["title", "description", "successCriteria", "targetDate"].contains(where: { truncated.contains("goal.\($0)") }) {
+            return false
+        }
+        return proposal.document.tasks.allSatisfy { task in
+            guard task.action == .update else { return true }
+            guard let taskID = task.taskId,
+                  context.includedTasks.contains(where: { $0.task.id == taskID && $0.task.goalId == goalID }) else { return false }
+            return !["title", "description", "dueDate"].contains(where: { truncated.contains("tasks.\(taskID).\($0)") })
+        }
+    }
+
+    public func loadGoalProposal(_ runID: String, force: Bool = false) async {
+        guard phase.isReady, hasValidatedServer, !loadingGoalProposalIDs.contains(runID),
+              let record = runRecords.first(where: { $0.id == runID && $0.kind == "goal_proposal" }),
+              record.status == .completed, let api, let session else { return }
+        if !force, goalProposals[runID] != nil { return }
+        let identity = identityGeneration
+        loadingGoalProposalIDs.insert(runID)
+        goalProposalErrors[runID] = nil
+        defer { if identity == identityGeneration { loadingGoalProposalIDs.remove(runID) } }
+        do {
+            guard let proposal = try await api.goalProposal(session, runID: runID) else {
+                throw POSAPIError.decoding("已完成的运行缺少草案，请刷新后重试")
+            }
+            guard identity == identityGeneration else { return }
+            guard proposal.runId == runID, proposal.conversationId == record.conversationID,
+                  proposal.goalId == record.goalID else { throw POSAPIError.decoding("草案与原会话或目标不匹配") }
+            try mergeGoalProposal(proposal)
+            persistSnapshot()
+        } catch {
+            guard identity == identityGeneration else { return }
+            goalProposalErrors[runID] = "读取草案失败：" + POSCoreBridge.message(for: POSCoreBridge.apiError(from: error))
+            if case .unauthorized = POSCoreBridge.apiError(from: error) { handle(error) }
+        }
+    }
+
+    /// 从同一 run 读取不可变草案，终态不能被迟到的 pending 响应覆盖。
+    private func mergeGoalProposal(_ proposal: GoalProposal) throws {
+        if let saved = goalProposals[proposal.runId] {
+            guard saved.id == proposal.id, saved.goalId == proposal.goalId,
+                  saved.conversationId == proposal.conversationId,
+                  saved.baseViewRevision == proposal.baseViewRevision,
+                  saved.document == proposal.document else { throw POSAPIError.decoding("草案原文已变化，未执行任何确认") }
+            if saved.status != .pending {
+                if proposal.status == .pending { return }
+                guard saved.status == proposal.status else { throw POSAPIError.decoding("草案状态与已确认结果不一致") }
+            }
+        }
+        goalProposals[proposal.runId] = proposal
+    }
+
+    @discardableResult
+    public func submitGoalProposal(_ runID: String, action: GoalProposalAction, identity: String) async -> Bool {
+        guard identity == cacheIdentityKey, phase.isReady, hasValidatedServer, connection.isOnline,
+              let proposal = goalProposals[runID], !savingGoalProposalIDs.contains(proposal.id),
+              let api, let session else { return false }
+        let existing = proposalCommands[proposal.id]
+        let command: GoalProposalCommand
+        if let existing, existing.command.action == action {
+            guard existing.state != .rejected else { return false }
+            command = existing.command
+        } else {
+            // 只有明确被拒绝的旧命令可以换成放弃；未确定结果时必须恢复原操作。
+            guard existing == nil || (existing?.state == .rejected && action == .dismiss),
+                  proposal.status == .pending else { return false }
+            if action == .apply, !canConfirmGoalProposal(proposal) { return false }
+            command = GoalProposalCommand(action: action)
+        }
+        var pending = PendingGoalProposalCommand(proposalID: proposal.id, command: command, state: .sending)
+        proposalCommands[proposal.id] = pending
+        goalProposalErrors[runID] = nil
+        // 存储失败绝不发网；保留同一命令，以便用户修复空间后重试。
+        guard persistSnapshot() else {
+            pending.state = .unconfirmed
+            pending.error = "原操作尚未保存到本机，未发送。请检查存储空间后恢复原操作。"
+            proposalCommands[proposal.id] = pending
+            return false
+        }
+        let generation = identityGeneration
+        savingGoalProposalIDs.insert(proposal.id)
+        defer { if generation == identityGeneration { savingGoalProposalIDs.remove(proposal.id) } }
+        do {
+            let result = try await api.commandGoalProposal(session, proposalID: proposal.id, command)
+            guard generation == identityGeneration else { return false }
+            guard result.proposal.id == proposal.id, result.proposal.runId == runID,
+                  result.proposal.status == (action == .apply ? .applied : .dismissed),
+                  action != .apply || (result.goalView != nil && result.goalView?.goal.id == result.proposal.appliedGoalId) else {
+                throw POSAPIError.decoding("草案确认回执与原操作不匹配")
+            }
+            try mergeGoalProposal(result.proposal)
+            proposalCommands[proposal.id] = nil
+            if let detail = result.goalView {
+                if (goalDetails[detail.id]?.viewRevision ?? 0) <= detail.viewRevision { goalDetails[detail.id] = detail }
+                mergeGoal(detail.goal)
+            }
+            persistSnapshot()
+            if let goalID = result.proposal.appliedGoalId {
+                await loadGoal(goalID, force: true)
+                guard generation == identityGeneration else { return false }
+                await refreshGoals()
+                guard generation == identityGeneration else { return false }
+            }
+            return true
+        } catch {
+            guard generation == identityGeneration else { return false }
+            let failure = POSCoreBridge.apiError(from: error)
+            switch failure {
+            case .conflict:
+                pending.state = .rejected
+                pending.error = "服务器拒绝了本次变更；目标或任务可能已更新。原草案已保留，请刷新核对并重新生成，不能覆盖新内容。"
+            case .unauthorized:
+                pending.state = .rejected
+                pending.error = "登录已失效，原草案和操作已保留。"
+                handle(failure)
+            case .server(let status, _, _) where (400..<500).contains(status) && status != 408 && status != 429:
+                pending.state = .rejected
+                pending.error = POSCoreBridge.message(for: failure)
+            default:
+                pending.state = .unconfirmed
+                pending.error = "结果未确认。已保留原操作，请恢复同一次操作，避免重复保存。"
+            }
+            proposalCommands[proposal.id] = pending
+            goalProposalErrors[runID] = pending.error
+            persistSnapshot()
+            if pending.state == .rejected {
+                await loadGoalProposal(runID, force: true)
+                guard generation == identityGeneration else { return false }
+                if let goalID = proposal.goalId { await loadGoal(goalID, force: true) }
+            }
+            return false
+        }
     }
 
     // MARK: - v2 目标、持久命令草稿与固定问答依据
@@ -807,14 +1016,14 @@ public final class AppModel: ObservableObject {
     public func associateCurrentConversation(with goalID: String?) {
         guard let id = selectedConversationID else { return }
         if let goalID {
-            guard supportsGoalQuestions, goals.contains(where: { $0.id == goalID }) || goalDetails[goalID] != nil else { return }
+            guard supportsGoalAssociation, goals.contains(where: { $0.id == goalID }) || goalDetails[goalID] != nil else { return }
         }
         conversationGoalIDs[id] = goalID
         persistSnapshot()
     }
 
     public func chatAboutGoal(_ goalID: String) async {
-        guard supportsGoalQuestions else { return }
+        guard supportsGoalAssociation else { return }
         let identity = identityGeneration
         if selectedConversationID == nil { await createConversation() }
         guard identity == identityGeneration, selectedConversationID != nil else { return }
@@ -929,6 +1138,9 @@ public final class AppModel: ObservableObject {
         pendingGoalActions = []
         goalDetailGenerations = [:]
         goalTaskGenerations = [:]
+        loadingGoalProposalIDs = []
+        savingGoalProposalIDs = []
+        goalProposalErrors = [:]
     }
 
     // 旧功能没有 v2 路由，调用时也只报告未接入，绝不伪造成功。
@@ -1052,6 +1264,12 @@ public final class AppModel: ObservableObject {
         selectedConversationID = snapshot.selectedConversationID
         pendingMessages = snapshot.pendingMessages
         runRecords = snapshot.runRecords
+        goalProposals = Dictionary(snapshot.proposalCache.proposals.map { ($0.runId, $0) }, uniquingKeysWith: { _, newer in newer })
+        proposalCommands = Dictionary(snapshot.proposalCache.pendingCommands.map { saved in
+            var command = saved
+            if command.state == .sending { command.state = .unconfirmed }
+            return (command.proposalID, command)
+        }, uniquingKeysWith: { _, newer in newer })
         goals = snapshot.goals
         goalDetails = Dictionary(snapshot.goalDetails.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
         conversationGoalIDs = snapshot.conversationGoalIDs
@@ -1086,7 +1304,9 @@ public final class AppModel: ObservableObject {
             goalCache: GoalCache(lastSyncedAt: goalsLastSyncedAt,
                 taskDetails: goalTaskDetails.values.sorted { $0.id < $1.id },
                 drafts: goalDrafts.values.sorted { $0.id < $1.id },
-                contexts: goalContexts.values.sorted { $0.id < $1.id }))
+                contexts: goalContexts.values.sorted { $0.id < $1.id }),
+            proposalCache: GoalProposalCache(proposals: goalProposals.values.sorted { $0.id < $1.id },
+                pendingCommands: proposalCommands.values.sorted { $0.proposalID < $1.proposalID }))
         do {
             try snapshotStore().saveSnapshot(snapshot)
             goalDraftStorageError = nil

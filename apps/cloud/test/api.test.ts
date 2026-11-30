@@ -83,6 +83,9 @@ class MemoryStore implements CloudStoreApi {
     this.conversations.find((item) => item.id === input.conversationId)!.updatedAt = timestamp
     return { message: { ...message }, run: { ...run }, created: true }
   }
+  appendGoalProposalMessage(_input: InsertMessageInput): MessageWithRun { throw new Error('proposal store not enabled in this test double') }
+  getGoalProposalForRun(_runId: string): null { return null }
+  commandGoalProposal(_id: string, _input: { deviceId: string; commandId: string; action: 'apply' | 'dismiss' }): null { return null }
   goalContextForRun(): null { return null }
   getRun(id: string): RunRecord | null {
     const run = this.runs.find((item) => item.id === id)

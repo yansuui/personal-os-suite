@@ -156,6 +156,32 @@ final class GoalContractTests: XCTestCase {
         XCTAssertNil(ordinary)
     }
 
+    func testLegacySnapshotDefaultsProposalCacheAndMessageMarkersToNil() throws {
+        let snapshot = try Fixtures.decode(CachedSnapshot.self, from: #"{"savedAt":"2026-11-27T00:00:00Z","timeline":[],"cursor":0,"tasks":[]}"#)
+        XCTAssertEqual(snapshot.proposalCache, GoalProposalCache())
+        let pending = try Fixtures.decode(PendingMessage.self,
+            from: #"{"conversationID":"conv-1","clientRequestID":"old","text":"old","createdAt":"now"}"#)
+        XCTAssertNil(pending.kind)
+        let run = try Fixtures.decode(Run.self,
+            from: #"{"id":"run-1","conversationId":"conv-1","messageId":"m1","status":"queued"}"#)
+        XCTAssertNil(run.kind)
+        let record = try Fixtures.decode(RunRecord.self,
+            from: #"{"runID":"run-1","conversationID":"conv-1","messageID":"m1","status":"queued"}"#)
+        XCTAssertNil(record.kind)
+    }
+
+    func testGoalProposalIntentMarkersSurviveCachedSnapshotRoundTrip() throws {
+        let pending = PendingMessage(conversationID: "conv-1", clientRequestID: "proposal-key", text: "写草案",
+            createdAt: "now", goalID: "goal-1", kind: "goal_proposal")
+        let run = RunRecord(runID: "run-1", conversationID: "conv-1", messageID: "m1", status: .completed,
+            goalID: "goal-1", kind: "goal_proposal")
+        let restored = try roundTrip(CachedSnapshot(savedAt: "now", pendingMessages: [pending], runRecords: [run]))
+        XCTAssertEqual(restored.pendingMessages.first?.kind, "goal_proposal")
+        XCTAssertEqual(restored.pendingMessages.first?.goalID, "goal-1")
+        XCTAssertEqual(restored.runRecords.first?.kind, "goal_proposal")
+        XCTAssertEqual(restored.runRecords.first?.goalID, "goal-1")
+    }
+
     private func json<T: Encodable>(_ value: T) throws -> [String: Any] {
         try XCTUnwrap(try JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as? [String: Any])
     }

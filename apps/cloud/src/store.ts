@@ -25,6 +25,9 @@ import type {
   GoalStatus,
   GoalQuestionContext,
   GoalQuestionTask,
+  GoalProposal,
+  GoalProposalDocument,
+  GoalProposalResult,
   GoalView,
   MessageRecord,
   MessageRole,
@@ -45,6 +48,20 @@ const CONVERSATION_COLUMNS = `id, owner_id AS ownerId, title,
 const MESSAGE_COLUMNS = `id, conversation_id AS conversationId, role, text,
   client_request_id AS clientRequestId, seq, created_at AS createdAt`
 const SCHEMA = `
+  CREATE TABLE IF NOT EXISTS goal_proposals (
+    id TEXT PRIMARY KEY NOT NULL,
+    run_id TEXT NOT NULL UNIQUE REFERENCES runs(id),
+    conversation_id TEXT NOT NULL REFERENCES conversations(id),
+    goal_id TEXT,
+    base_view_revision INTEGER,
+    document_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'applied', 'dismissed')),
+    applied_goal_id TEXT,
+    applied_goal_view_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  ) STRICT;
+
   CREATE TABLE IF NOT EXISTS devices (
     id TEXT PRIMARY KEY NOT NULL,
     name TEXT NOT NULL,
@@ -80,6 +97,7 @@ const SCHEMA = `
     conversation_id TEXT NOT NULL REFERENCES conversations(id),
     message_id TEXT NOT NULL UNIQUE REFERENCES messages(id),
     goal_id TEXT,
+    kind TEXT CHECK (kind IS NULL OR kind = 'goal_proposal'),
     status TEXT NOT NULL CHECK (
       status IN ('queued', 'running', 'completed', 'failed', 'canceled')
     ),
@@ -166,7 +184,7 @@ const SCHEMA = `
 `
 
 const RUN_COLUMNS = `id, conversation_id AS conversationId, message_id AS messageId,
-  goal_id AS goalId, status, lease_token AS leaseToken, leased_until AS leasedUntil,
+  goal_id AS goalId, kind, status, lease_token AS leaseToken, leased_until AS leasedUntil,
   created_at AS createdAt, started_at AS startedAt, finished_at AS finishedAt,
   result_text AS resultText, error`
 const GOAL_COLUMNS = `id, owner_id AS ownerId, title, description,
@@ -224,6 +242,9 @@ export class CloudStore implements CloudStoreApi {
       const runColumns = this.#all<{ name: string }>('PRAGMA table_info(runs)')
       if (!runColumns.some(column => column.name === 'goal_id')) {
         this.#db.exec('ALTER TABLE runs ADD COLUMN goal_id TEXT')
+      }
+      if (!runColumns.some(column => column.name === 'kind')) {
+        this.#db.exec("ALTER TABLE runs ADD COLUMN kind TEXT CHECK (kind IS NULL OR kind = 'goal_proposal')")
       }
       this.#db.exec(`UPDATE runs SET goal_id = (
         SELECT goal_id FROM goal_contexts WHERE goal_contexts.run_id = runs.id
@@ -333,6 +354,9 @@ export class CloudStore implements CloudStoreApi {
             `SELECT ${RUN_COLUMNS} FROM runs WHERE message_id = ?`, message.id,
           )
           if (!run) throw new Error(`Missing run for message: ${message.id}`)
+          if (run.kind != null) {
+            throw new GoalCommandError('goal_proposal_conflict', 'The client request is already bound to a goal proposal.')
+          }
           if (run.goalId !== (input.goalId ?? null)) {
             throw new GoalCommandError('goal_question_conflict', 'The client request is already bound to a different intent.')
           }
@@ -381,6 +405,48 @@ export class CloudStore implements CloudStoreApi {
     })
   }
 
+  appendGoalProposalMessage(input: InsertMessageInput): MessageWithRun {
+    if (input.role !== 'user' || input.clientRequestId === null) {
+      throw new TypeError('goal proposals require a user message and clientRequestId')
+    }
+    return this.#transaction(() => {
+      if (!this.getConversation(input.conversationId)) throw new ConversationNotFoundError(input.conversationId)
+      const goalId = input.goalId ?? null
+      const message = this.#one<MessageRecord>(`SELECT ${MESSAGE_COLUMNS}
+        FROM messages WHERE conversation_id = ? AND client_request_id = ?`, input.conversationId, input.clientRequestId)
+      if (message) {
+        const run = this.#one<RunRecord>(`SELECT ${RUN_COLUMNS} FROM runs WHERE message_id = ?`, message.id)
+        if (!run) throw new Error(`Missing run for message: ${message.id}`)
+        const context = goalId === null ? null : this.goalContextForRun(run.id)
+        if (run.kind !== 'goal_proposal' || run.goalId !== goalId || message.text !== input.text ||
+            (goalId !== null && (!context || context.goalId !== goalId))) {
+          throw new GoalCommandError('goal_proposal_conflict', 'The client request is already bound to a different intent or payload.')
+        }
+        return { message, run, created: false }
+      }
+      if (goalId !== null) {
+        const goal = this.#one<GoalRecord>(`SELECT ${GOAL_COLUMNS} FROM goals WHERE id = ?`, goalId)
+        if (!goal) throw new GoalCommandError('goal_not_found', 'Goal not found.')
+        if (goal.status !== 'active') throw new GoalCommandError('goal_read_only', 'Only active goals can be used for proposals.')
+      }
+      const now = this.#clock().toISOString()
+      const createdMessage = this.#insertMessage(input.conversationId, 'user', input.text, input.clientRequestId, now)
+      const run: RunRecord = {
+        id: randomUUID(), conversationId: input.conversationId, messageId: createdMessage.id,
+        status: 'queued', leaseToken: null, leasedUntil: null, createdAt: now,
+        startedAt: null, finishedAt: null, resultText: null, error: null,
+        goalId, kind: 'goal_proposal',
+      }
+      this.#db.prepare(`INSERT INTO runs
+        (id, conversation_id, message_id, goal_id, kind, status, created_at)
+        VALUES (?, ?, ?, ?, 'goal_proposal', 'queued', ?)`).run(
+        run.id, run.conversationId, run.messageId, goalId, now,
+      )
+      if (goalId !== null) this.#insertGoalContext(run.id, goalId, now)
+      return { message: createdMessage, run, created: true }
+    })
+  }
+
   goalContextForRun(runId: string): GoalQuestionContext | null {
     const run = this.getRun(runId)
     if (!run) return null
@@ -391,6 +457,134 @@ export class CloudStore implements CloudStoreApi {
     if (!row) throw new GoalCommandError('goal_context_unavailable', 'The goal-question snapshot is unavailable.')
     try { return JSON.parse(row.contextJson) as GoalQuestionContext }
     catch { throw new GoalCommandError('goal_context_unavailable', 'The goal-question snapshot is invalid.') }
+  }
+
+  getGoalProposalForRun(runId: string): GoalProposal | null {
+    const run = this.getRun(runId)
+    if (run?.kind !== 'goal_proposal' || run.status !== 'completed') return null
+    const row = this.#one<{
+      id: string; runId: string; conversationId: string; goalId: string | null; baseViewRevision: number | null;
+      documentJson: string; status: GoalProposal['status']; appliedGoalId: string | null;
+      appliedGoalViewJson: string | null; createdAt: string; updatedAt: string
+    }>(`SELECT id, run_id AS runId, conversation_id AS conversationId, goal_id AS goalId,
+      base_view_revision AS baseViewRevision, document_json AS documentJson, status,
+      applied_goal_id AS appliedGoalId, applied_goal_view_json AS appliedGoalViewJson,
+      created_at AS createdAt, updated_at AS updatedAt FROM goal_proposals WHERE run_id = ?`, runId)
+    if (!row) {
+      const run = this.getRun(runId)
+      if (run?.kind === 'goal_proposal' && run.status === 'completed') {
+        throw new GoalCommandError('goal_proposal_missing', 'Completed proposal run has no persisted proposal.')
+      }
+      return null
+    }
+    return {
+      id: row.id, runId: row.runId, conversationId: row.conversationId, goalId: row.goalId,
+      baseViewRevision: row.baseViewRevision, document: JSON.parse(row.documentJson), status: row.status,
+      appliedGoalId: row.appliedGoalId, createdAt: row.createdAt, updatedAt: row.updatedAt,
+    }
+  }
+
+  commandGoalProposal(id: string, input: { deviceId: string; commandId: string; action: 'apply' | 'dismiss' }): CommandResult<GoalProposalResult> | null {
+    const operation = `proposal:${id}:${input.action}`
+    const payload = { action: input.action, proposalId: id }
+    const payloadHash = createHash('sha256').update(canonicalJson({ operation, payload })).digest('hex')
+    return this.#transaction(() => {
+      const receipt = this.#one<{ operation: string; payloadHash: string; resultJson: string }>(
+        `SELECT operation, payload_hash AS payloadHash, result_json AS resultJson
+         FROM command_receipts WHERE device_id = ? AND command_id = ?`, input.deviceId, input.commandId)
+      if (receipt) {
+        if (receipt.operation !== operation || receipt.payloadHash !== payloadHash) {
+          throw new GoalCommandError('command_id_conflict', 'commandId was already used for another proposal action.')
+        }
+        return { value: JSON.parse(receipt.resultJson) as GoalProposalResult, created: false }
+      }
+      const row = this.#one<{
+        id: string; runId: string; conversationId: string; goalId: string | null; baseViewRevision: number | null;
+        documentJson: string; status: GoalProposal['status']; appliedGoalId: string | null;
+        appliedGoalViewJson: string | null; createdAt: string; updatedAt: string
+      }>(`SELECT id, run_id AS runId, conversation_id AS conversationId, goal_id AS goalId,
+        base_view_revision AS baseViewRevision, document_json AS documentJson, status,
+        applied_goal_id AS appliedGoalId, applied_goal_view_json AS appliedGoalViewJson,
+        created_at AS createdAt, updated_at AS updatedAt FROM goal_proposals WHERE id = ?`, id)
+      if (!row) return null
+      const toProposal = (): GoalProposal => ({ id: row.id, runId: row.runId, conversationId: row.conversationId,
+        goalId: row.goalId, baseViewRevision: row.baseViewRevision, document: JSON.parse(row.documentJson),
+        status: row.status, appliedGoalId: row.appliedGoalId, createdAt: row.createdAt, updatedAt: row.updatedAt })
+      if (row.status !== 'pending') {
+        if ((row.status === 'applied') !== (input.action === 'apply')) {
+          throw new GoalCommandError('proposal_not_pending', 'Proposal is no longer pending.')
+        }
+        if (row.status === 'applied' && !row.appliedGoalViewJson) {
+          throw new GoalCommandError('goal_proposal_missing', 'Applied proposal has no persisted goal view.')
+        }
+        const value: GoalProposalResult = { proposal: toProposal(),
+          goalView: row.appliedGoalViewJson === null ? null : JSON.parse(row.appliedGoalViewJson) as GoalView }
+        this.#db.prepare(`INSERT INTO command_receipts
+          (device_id, command_id, operation, payload_hash, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
+          .run(input.deviceId, input.commandId, operation, payloadHash, JSON.stringify(value), this.#clock().toISOString())
+        return { value, created: false }
+      }
+      const run = this.getRun(row.runId)
+      if (!run || run.status !== 'completed' || run.kind !== 'goal_proposal') throw new GoalCommandError('proposal_not_pending', 'Proposal run is not completed.')
+      const now = this.#clock().toISOString()
+      let goalView: GoalView | null = null
+      let appliedGoalId: string | null = null
+      if (input.action === 'apply') {
+        const document = JSON.parse(row.documentJson) as GoalProposalDocument
+        if (row.goalId !== null) {
+          const goal = this.#one<GoalRecord>(`SELECT ${GOAL_COLUMNS} FROM goals WHERE id = ?`, row.goalId)
+          if (!goal) throw new GoalCommandError('goal_not_found', 'Goal not found.')
+          if (goal.status !== 'active') throw new GoalCommandError('proposal_stale', 'Goal is no longer active.')
+          if (this.#viewRevision(row.goalId) !== row.baseViewRevision) throw new GoalCommandError('proposal_stale', 'Goal or task has changed; regenerate the proposal.')
+          if (document.goal) {
+            this.#db.prepare(`UPDATE goals SET title = ?, description = ?, success_criteria = ?, target_date = ?,
+              revision = revision + 1, updated_at = ? WHERE id = ?`).run(
+              document.goal.title, document.goal.description, document.goal.successCriteria, document.goal.targetDate, now, row.goalId)
+          }
+          for (const task of document.tasks) {
+            if (task.action === 'create') {
+              const count = Number(this.#one<{ count: number }>('SELECT COUNT(*) AS count FROM tasks WHERE goal_id = ?', row.goalId)?.count ?? 0)
+              if (count >= 100) throw new GoalCommandError('task_limit', 'A goal can contain at most 100 tasks.')
+              const taskId = randomUUID()
+              this.#db.prepare(`INSERT INTO tasks (id, owner_id, goal_id, title, description, due_date, status, blocked_reason, result_note, revision, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'todo', NULL, NULL, 1, ?, ?)`).run(taskId, OWNER_ID, row.goalId, task.title, task.description, task.dueDate, now, now)
+              this.#insertProgress(taskId, input.deviceId, 'status', null, null, 'todo', now)
+            } else {
+              const current = this.#one<TaskRecord>(`SELECT ${TASK_COLUMNS} FROM tasks WHERE id = ? AND goal_id = ?`, task.taskId, row.goalId)
+              if (!current) throw new GoalCommandError('proposal_stale', 'Task is no longer part of the goal.')
+              this.#db.prepare(`UPDATE tasks SET title = ?, description = ?, due_date = ?, revision = revision + 1, updated_at = ? WHERE id = ?`).run(task.title, task.description, task.dueDate, now, task.taskId)
+            }
+          }
+          if (document.goal || document.tasks.length > 0) this.#touchGoal(row.goalId, now)
+          appliedGoalId = row.goalId
+        } else {
+          if (!document.goal) throw new GoalCommandError('proposal_stale', 'New goal proposal is missing goal fields.')
+          const goalId = randomUUID()
+          this.#db.prepare(`INSERT INTO goals
+            (id, owner_id, title, description, success_criteria, target_date, status, archived_from_status, revision, view_revision, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'active', NULL, 1, 1, ?, ?)`).run(goalId, OWNER_ID, document.goal.title, document.goal.description, document.goal.successCriteria, document.goal.targetDate, now, now)
+          let count = 0
+          for (const task of document.tasks) {
+            if (task.action !== 'create') throw new GoalCommandError('proposal_stale', 'New goals accept create tasks only.')
+            if (++count > 100) throw new GoalCommandError('task_limit', 'A goal can contain at most 100 tasks.')
+            const taskId = randomUUID()
+            this.#db.prepare(`INSERT INTO tasks (id, owner_id, goal_id, title, description, due_date, status, blocked_reason, result_note, revision, created_at, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, 'todo', NULL, NULL, 1, ?, ?)`).run(taskId, OWNER_ID, goalId, task.title, task.description, task.dueDate, now, now)
+            this.#insertProgress(taskId, input.deviceId, 'status', null, null, 'todo', now)
+          }
+          appliedGoalId = goalId
+        }
+        goalView = this.#goalView(appliedGoalId)!
+      }
+      const proposalStatus = input.action === 'apply' ? 'applied' : 'dismissed'
+      this.#db.prepare(`UPDATE goal_proposals SET status = ?, applied_goal_id = ?, applied_goal_view_json = ?, updated_at = ? WHERE id = ?`)
+        .run(proposalStatus, appliedGoalId, goalView ? JSON.stringify(goalView) : null, now, id)
+      const value: GoalProposalResult = { proposal: { ...toProposal(), status: proposalStatus, appliedGoalId, updatedAt: now }, goalView }
+      this.#db.prepare(`INSERT INTO command_receipts
+        (device_id, command_id, operation, payload_hash, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
+        .run(input.deviceId, input.commandId, operation, payloadHash, JSON.stringify(value), now)
+      return { value, created: true }
+    })
   }
 
   listGoals(status?: GoalStatus, after = 0, limit = 50): { goals: GoalListItem[]; nextCursor: number | null } {
@@ -416,21 +610,20 @@ export class CloudStore implements CloudStoreApi {
   }
 
   getGoalView(id: string): GoalView | null {
-    return this.#transaction(() => {
-      const goal = this.#one<GoalRecord>(`SELECT ${GOAL_COLUMNS} FROM goals WHERE id = ?`, id)
-      if (!goal) return null
-      const tasks = this.#all<TaskRecord>(`SELECT ${TASK_COLUMNS} FROM tasks
-        WHERE goal_id = ? ORDER BY CASE status
-          WHEN 'blocked' THEN 0 WHEN 'in_progress' THEN 1 WHEN 'todo' THEN 2
-          WHEN 'completed' THEN 3 ELSE 4 END, created_at ASC, id ASC`, id)
-      return {
-        goal,
-        tasks,
-        summary: this.#goalSummary(goal.id, goal.updatedAt),
-        viewRevision: this.#viewRevision(goal.id),
-        asOf: this.#clock().toISOString(),
-      }
-    })
+    return this.#transaction(() => this.#goalView(id))
+  }
+
+  #goalView(id: string): GoalView | null {
+    const goal = this.#one<GoalRecord>(`SELECT ${GOAL_COLUMNS} FROM goals WHERE id = ?`, id)
+    if (!goal) return null
+    const tasks = this.#all<TaskRecord>(`SELECT ${TASK_COLUMNS} FROM tasks
+      WHERE goal_id = ? ORDER BY CASE status
+        WHEN 'blocked' THEN 0 WHEN 'in_progress' THEN 1 WHEN 'todo' THEN 2
+        WHEN 'completed' THEN 3 ELSE 4 END, created_at ASC, id ASC`, id)
+    return {
+      goal, tasks, summary: this.#goalSummary(goal.id, goal.updatedAt),
+      viewRevision: this.#viewRevision(goal.id), asOf: this.#clock().toISOString(),
+    }
   }
 
   createGoal(input: CreateGoalInput): CommandResult<GoalRecord> {
@@ -626,7 +819,7 @@ export class CloudStore implements CloudStoreApi {
     return this.#one<RunRecord>(`SELECT ${RUN_COLUMNS} FROM runs WHERE id = ?`, id)
   }
 
-  leaseRun(input: { leaseMs: number; goalQuestionsVersion?: number }): RunLease | null {
+  leaseRun(input: { leaseMs: number; goalQuestionsVersion?: number; goalProposalsVersion?: number }): RunLease | null {
     if (!Number.isSafeInteger(input.leaseMs) || input.leaseMs <= 0) {
       throw new RangeError('leaseMs must be a positive safe integer')
     }
@@ -639,8 +832,15 @@ export class CloudStore implements CloudStoreApi {
         return null
       }
       const run = this.#one<RunRecord>(`SELECT ${RUN_COLUMNS} FROM runs
-        WHERE status = 'queued' AND (goal_id IS NULL OR ? = 1)
-        ORDER BY created_at ASC, rowid ASC LIMIT 1`, input.goalQuestionsVersion === 1 ? 1 : 0)
+        WHERE status = 'queued'
+          AND (kind IS NULL OR ? = 1)
+          AND (goal_id IS NULL OR ? = 1)
+          AND (kind IS NULL OR goal_id IS NULL OR (? = 1 AND ? = 1))
+        ORDER BY created_at ASC, rowid ASC LIMIT 1`,
+      input.goalProposalsVersion === 1 ? 1 : 0,
+      input.goalQuestionsVersion === 1 ? 1 : 0,
+      input.goalProposalsVersion === 1 ? 1 : 0,
+      input.goalQuestionsVersion === 1 ? 1 : 0)
       if (!run) return null
 
       const leaseToken = randomUUID()
@@ -658,7 +858,16 @@ export class CloudStore implements CloudStoreApi {
     }
     return this.#transaction(() => {
       const now = this.#clock().toISOString()
-      const resultText = input.resultText ?? null
+      const current = this.getRun(id)
+      if (!current || current.status !== 'running' || current.leaseToken !== leaseToken ||
+          current.leasedUntil === null || current.leasedUntil <= now) return null
+      if (input.status === 'completed' && current.kind === 'goal_proposal' && !input.proposal) {
+        throw new TypeError('A completed goal proposal run requires a validated proposal document.')
+      }
+      if (input.proposal !== undefined && (current.kind !== 'goal_proposal' || input.status !== 'completed')) {
+        throw new TypeError('Proposal documents are only valid for completed goal proposal runs.')
+      }
+      let resultText = input.proposal === undefined ? (input.resultText ?? null) : '这是一个待确认草案，尚未保存。请预览后确认。'
       const result = this.#db.prepare(`UPDATE runs SET status = ?, result_text = ?,
         error = ?, finished_at = ?, lease_token = NULL, leased_until = NULL
         WHERE id = ? AND status = 'running' AND lease_token = ? AND leased_until > ?`).run(
@@ -667,6 +876,22 @@ export class CloudStore implements CloudStoreApi {
       if (result.changes === 0) return null
 
       const run = this.getRun(id)!
+      if (input.status === 'completed' && input.proposal !== undefined) {
+        const context = current.goalId === null ? null : this.goalContextForRun(id)
+        const proposal: GoalProposal = {
+          id: randomUUID(), runId: id, conversationId: current.conversationId,
+          goalId: current.goalId ?? null, baseViewRevision: context?.viewRevision ?? null,
+          document: input.proposal, status: 'pending', appliedGoalId: null,
+          createdAt: now, updatedAt: now,
+        }
+        this.#db.prepare(`INSERT INTO goal_proposals
+          (id, run_id, conversation_id, goal_id, base_view_revision, document_json, status,
+           applied_goal_id, applied_goal_view_json, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)`).run(
+          proposal.id, id, proposal.conversationId, proposal.goalId, proposal.baseViewRevision,
+          JSON.stringify(proposal.document), now, now,
+        )
+      }
       if (input.status === 'completed' && resultText !== null && resultText !== '') {
         this.#insertMessage(run.conversationId, 'assistant', resultText, null, now)
       }
@@ -906,7 +1131,10 @@ export class CloudStore implements CloudStoreApi {
   #one<T>(sql: string, ...parameters: SQLInputValue[]): T | null {
     const row = this.#db.prepare(sql).get(...parameters)
     // Queries use explicit aliases matching the public record contracts.
-    return row === undefined ? null : { ...row } as T
+    if (row === undefined) return null
+    const result = { ...row } as Record<string, unknown>
+    if ('kind' in result && result.kind === null) delete result.kind
+    return result as T
   }
 
   #all<T>(sql: string, ...parameters: SQLInputValue[]): T[] {

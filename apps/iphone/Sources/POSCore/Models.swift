@@ -96,6 +96,8 @@ public struct Run: Sendable, Codable, Equatable {
     public let status: String
     public let error: String?
     public let goalId: String?
+    /// 缺省/null 保持 P2-A；非空 marker 必须随运行持久保存。
+    public let kind: String?
 }
 
 public enum RunStatus: String, Sendable, Codable, CaseIterable {
@@ -134,10 +136,11 @@ public struct RunRecord: Sendable, Codable, Equatable, Identifiable {
     public var pollingError: String?
     public var cancellationError: String?
     public var goalID: String?
+    public let kind: String?
 
     public init(runID: String, conversationID: String, messageID: String, status: RunStatus,
                 serverError: String? = nil, pollingError: String? = nil, cancellationError: String? = nil,
-                goalID: String? = nil) {
+                goalID: String? = nil, kind: String? = nil) {
         self.runID = runID
         self.conversationID = conversationID
         self.messageID = messageID
@@ -146,6 +149,7 @@ public struct RunRecord: Sendable, Codable, Equatable, Identifiable {
         self.pollingError = pollingError
         self.cancellationError = cancellationError
         self.goalID = goalID
+        self.kind = kind
     }
 }
 
@@ -164,14 +168,16 @@ public struct PendingMessage: Sendable, Codable, Equatable, Identifiable {
     public let createdAt: String
     /// nil 同时兼容升级前的普通待发消息；重试时绝不读取当前关联替代它。
     public let goalID: String?
+    public let kind: String?
 
     public init(conversationID: String, clientRequestID: String = UUID().uuidString,
-                text: String, createdAt: String, goalID: String? = nil) {
+                text: String, createdAt: String, goalID: String? = nil, kind: String? = nil) {
         self.conversationID = conversationID
         self.clientRequestID = clientRequestID
         self.text = text
         self.createdAt = createdAt
         self.goalID = goalID
+        self.kind = kind
     }
 
     public var request: SendMessageRequest {
@@ -265,11 +271,12 @@ public struct CachedSnapshot: Sendable, Codable, Equatable {
     public let conversationGoalIDs: [String: String]
     public let identityKey: String?
     public let goalCache: GoalCache
+    public let proposalCache: GoalProposalCache
 
     private enum CodingKeys: String, CodingKey {
         case savedAt, timeline, cursor, tasks, context
         case conversations, selectedConversationID, conversationStates, pendingMessages, runRecords
-        case goals, goalDetails, conversationGoalIDs, identityKey, goalCache
+        case goals, goalDetails, conversationGoalIDs, identityKey, goalCache, proposalCache
     }
 
     public init(savedAt: String, timeline: [ChatMessage] = [], cursor: Int = 0,
@@ -277,7 +284,8 @@ public struct CachedSnapshot: Sendable, Codable, Equatable {
                 conversations: [Conversation] = [], selectedConversationID: String? = nil,
                 conversationStates: [ConversationSnapshot] = [], pendingMessages: [PendingMessage] = [],
                 runRecords: [RunRecord] = [], goals: [Goal] = [], goalDetails: [GoalDetail] = [],
-                conversationGoalIDs: [String: String] = [:], identityKey: String? = nil, goalCache: GoalCache = GoalCache()) {
+                conversationGoalIDs: [String: String] = [:], identityKey: String? = nil, goalCache: GoalCache = GoalCache(),
+                proposalCache: GoalProposalCache = GoalProposalCache()) {
         self.savedAt = savedAt
         self.timeline = timeline
         self.cursor = cursor
@@ -293,6 +301,7 @@ public struct CachedSnapshot: Sendable, Codable, Equatable {
         self.conversationGoalIDs = conversationGoalIDs
         self.identityKey = identityKey
         self.goalCache = goalCache
+        self.proposalCache = proposalCache
     }
 
     public init(from decoder: Decoder) throws {
@@ -312,5 +321,6 @@ public struct CachedSnapshot: Sendable, Codable, Equatable {
         conversationGoalIDs = try values.decodeIfPresent([String: String].self, forKey: .conversationGoalIDs) ?? [:]
         identityKey = try values.decodeIfPresent(String.self, forKey: .identityKey)
         goalCache = try values.decodeIfPresent(GoalCache.self, forKey: .goalCache) ?? GoalCache()
+        proposalCache = try values.decodeIfPresent(GoalProposalCache.self, forKey: .proposalCache) ?? GoalProposalCache()
     }
 }

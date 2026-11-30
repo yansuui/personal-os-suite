@@ -3,8 +3,8 @@
 个人助手的独立仓库：**云端服务 / DSH 桌面插件 / iPhone 原生客户端**共用一套协议，
 与旧的 `dsh-plugins/dsh-personal-os` 插件仓库**完全隔离**（旧仓库不再承接新功能）。
 
-> 当前状态：**iPhone 客户端已可构建（待首次 CI 编译验收）**；云端与插件目录为占位，
-> 迁移在 R1 阶段按 `docs/split/00-decision.md` 的结论推进。
+> 当前状态：P2-A 目标、任务和目标问答已由用户确认核心真机流程通过；本分支正在补齐 P2-B 变更草案、确认事务和恢复流程。
+> P2-B 规则见[冻结契约](packages/contracts/PHASE-2B-GOAL-PROPOSALS.md)，实际测试、构建与尚未执行的边界见[验证记录](docs/P2-B-VALIDATION.md)。
 
 ## 目录
 

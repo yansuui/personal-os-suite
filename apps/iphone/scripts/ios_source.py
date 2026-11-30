@@ -25,6 +25,7 @@ FILES = (
     "apps/iphone/scripts/validate-minimal-v2.cjs",
     "packages/contracts/MINIMAL-V2-CONTRACT.md",
     "packages/contracts/PHASE-2-GOALS-TASKS.md",
+    "packages/contracts/PHASE-2B-GOAL-PROPOSALS.md",
     "docs/P2-A-MACOS-VALIDATION.md",
 )
 TREES = (

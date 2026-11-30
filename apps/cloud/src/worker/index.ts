@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises'
-import type { GoalQuestionContext, MessageRecord, RunRecord } from '../types.ts'
+import type { GoalProposalDocument, GoalQuestionContext, MessageRecord, RunRecord } from '../types.ts'
 
 export interface WorkerConfig {
   apiBaseUrl: string
@@ -81,8 +81,97 @@ function runRecord(value: unknown): RunRecord {
   const run = object(value)
   if (!opaque(run.id) || !opaque(run.conversationId) || !opaque(run.messageId) ||
       (run.goalId !== undefined && run.goalId !== null && !opaque(run.goalId)) ||
+      (run.kind !== undefined && run.kind !== null && run.kind !== 'goal_proposal') ||
       !['queued', 'running', 'completed', 'failed', 'canceled'].includes(String(run.status))) throw new WorkerError('invalid_run')
   return run as unknown as RunRecord
+}
+function proposalFail(): never { throw new WorkerError('invalid_proposal_json') }
+function proposalObject(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) proposalFail()
+  return value as Record<string, unknown>
+}
+function proposalKeys(value: Record<string, unknown>, keys: string[]): void {
+  const actual = Object.keys(value)
+  if (actual.length !== keys.length || keys.some(key => !Object.hasOwn(value, key))) proposalFail()
+}
+function proposalText(value: unknown, summary = false): string {
+  if (typeof value !== 'string' || !value.trim() || (summary && value.length > 500)) proposalFail()
+  return value
+}
+function proposalNullableText(value: unknown): string | null {
+  if (value === null) return null
+  if (typeof value !== 'string') proposalFail()
+  return value
+}
+function proposalDate(value: unknown): string | null {
+  if (value === null) return null
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) proposalFail()
+  const parsed = new Date(`${value}T00:00:00.000Z`)
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== value) proposalFail()
+  return value
+}
+
+/** Independent strict parser; model output must be exactly one JSON object. */
+export function parseGoalProposalOutput(content: string, goalId: string | null, context: GoalQuestionContext | null): GoalProposalDocument {
+  if (typeof content !== 'string' || content.length > 16_000) proposalFail()
+  let raw: unknown
+  try { raw = JSON.parse(content) } catch { proposalFail() }
+  const root = proposalObject(raw)
+  proposalKeys(root, ['summary', 'goal', 'tasks'])
+  const summary = proposalText(root.summary, true)
+  if (!Array.isArray(root.tasks) || root.tasks.length > 10) proposalFail()
+  let goal: GoalProposalDocument['goal']
+  if (root.goal === null) goal = null
+  else {
+    const source = proposalObject(root.goal)
+    proposalKeys(source, ['title', 'description', 'successCriteria', 'targetDate'])
+    goal = {
+      title: proposalText(source.title),
+      description: proposalNullableText(source.description),
+      successCriteria: proposalNullableText(source.successCriteria),
+      targetDate: proposalDate(source.targetDate),
+    }
+  }
+  if (goalId === null && goal === null) proposalFail()
+  if (goalId !== null && (!context || context.goalId !== goalId)) proposalFail()
+  const seen = new Set<string>()
+  let changed = goal !== null && goalId === null
+  if (goal !== null && goalId !== null) {
+    const baseline = context!.goal
+    changed = goal.title !== baseline.title || goal.description !== baseline.description ||
+      goal.successCriteria !== baseline.successCriteria || goal.targetDate !== baseline.targetDate
+    for (const field of ['title', 'description', 'successCriteria']) {
+      if (context!.omissions.truncatedFields.includes(`goal.${field}`)) proposalFail()
+    }
+  }
+  const tasks = root.tasks.map((item, index) => {
+    const task = proposalObject(item)
+    if (task.action === 'create') {
+      proposalKeys(task, ['action', 'title', 'description', 'dueDate'])
+      if (goalId === null && goal === null) proposalFail()
+      changed = true
+      return { action: 'create' as const, title: proposalText(task.title),
+        description: proposalNullableText(task.description), dueDate: proposalDate(task.dueDate) }
+    }
+    if (task.action !== 'update' || goalId === null) proposalFail()
+    proposalKeys(task, ['action', 'taskId', 'title', 'description', 'dueDate'])
+    const taskId = proposalText(task.taskId)
+    if (seen.has(taskId)) proposalFail()
+    seen.add(taskId)
+    const included = context!.includedTasks.find(value => value.task.id === taskId)
+    if (!included || included.task.goalId !== goalId) proposalFail()
+    for (const field of ['title', 'description', 'dueDate']) {
+      if (context!.omissions.truncatedFields.includes(`tasks.${taskId}.${field}`)) proposalFail()
+    }
+    const title = proposalText(task.title)
+    const description = proposalNullableText(task.description)
+    const dueDate = proposalDate(task.dueDate)
+    if (title === included.task.title && description === included.task.description && dueDate === included.task.dueDate) proposalFail()
+    changed = true
+    return { action: 'update' as const, taskId, title, description, dueDate }
+  })
+  if (!changed) proposalFail()
+  return { summary, goal, tasks }
 }
 
 async function json(response: Response, limit: number, signal: AbortSignal): Promise<unknown> {
@@ -225,7 +314,7 @@ export class ChatWorker {
     return context
   }
 
-  async #generate(messages: ChatTurn[], signal: AbortSignal, conversationId: string): Promise<string> {
+  async #generate(messages: ChatTurn[], signal: AbortSignal, conversationId: string, proposal = false): Promise<string> {
     const modelSignal = AbortSignal.any([signal, AbortSignal.timeout(this.config.modelTimeoutMs)])
     const responses = this.config.modelApi === 'responses'
     const body = responses
@@ -251,7 +340,10 @@ export class ChatWorker {
         const texts: string[] = []
         for (const value of result.output) {
           const item = object(value)
-          if (item.type !== 'message') continue
+          if (item.type !== 'message') {
+            if (proposal && item.type !== 'reasoning') throw new WorkerError('invalid_model_response')
+            continue
+          }
           if (item.role !== 'assistant' || item.status !== 'completed' || !Array.isArray(item.content)) throw new WorkerError('invalid_model_response')
           for (const value of item.content) {
             const part = object(value)
@@ -263,7 +355,12 @@ export class ChatWorker {
       } else {
         const choices = result.choices
         if (!Array.isArray(choices) || !choices.length) throw new WorkerError('invalid_model_response')
-        content = object(object(choices[0]).message).content
+        const message = object(object(choices[0]).message)
+        if (proposal && (message.function_call != null ||
+            (message.tool_calls !== undefined && (!Array.isArray(message.tool_calls) || message.tool_calls.length > 0)))) {
+          throw new WorkerError('invalid_model_response')
+        }
+        content = message.content
       }
       if (typeof content !== 'string' || !content.trim() || content.length > 200_000) throw new WorkerError('invalid_model_response')
       return content
@@ -304,7 +401,7 @@ export class ChatWorker {
       validateAgentIdentity(await this.#request('/v2/me', parent))
       const leaseStarted = performance.now()
       const lease = object(await this.#request('/v2/runs/lease', parent, {
-      leaseMs: this.config.leaseMs, goalQuestionsVersion: 1,
+      leaseMs: this.config.leaseMs, goalQuestionsVersion: 1, goalProposalsVersion: 1,
     }))
       if (lease.run === null && lease.leaseToken === null) return { status: 'idle' }
       const run = runRecord(lease.run)
@@ -319,10 +416,28 @@ export class ChatWorker {
       stopWatching = new AbortController()
       watch = this.#watch(run, leaseToken, active, AbortSignal.any([workSignal, stopWatching.signal]))
       let resultText: string | undefined
+      let proposal: GoalProposalDocument | undefined
       let errorText: string | undefined
       try {
         const messages = await this.#context(run, workSignal)
-        resultText = await this.#generate(messages, workSignal, run.conversationId)
+        if (run.kind === 'goal_proposal') {
+          messages.unshift({ role: 'system', content: [
+            '你生成的是尚未保存、需要用户完整预览确认的草案。只输出单一严格 JSON 对象，禁止 Markdown 围栏、前后解释、工具调用或未知字段。',
+            '完整结构：{"summary":"1..500字符","goal":null,"tasks":[]}；整个 JSON 最多16000字符，tasks 最多10项，禁止空变更。',
+            'goal 非 null 时必须完整提供 {"title":"非空标题","description":null,"successCriteria":null,"targetDate":null}；三个可空文本/日期字段均须存在。',
+            '新目标必须提供 goal，且 tasks 只允许 create；关联目标的 goal=null 表示正文不变，非 null 表示完整替换这四字段。',
+            '任务创建必须为 {"action":"create","title":"非空标题","description":null,"dueDate":null}；任务文本编辑必须为 {"action":"update","taskId":"快照中原始ID","title":"非空标题","description":null,"dueDate":null}。',
+            'description、successCriteria 可为字符串或 null；targetDate、dueDate 只能为有效 YYYY-MM-DD 自然日或 null。',
+            '只能修改绑定资料快照中实际包含且相关字段未被截断的目标/任务；不猜省略的 taskId，不重复 taskId，资料不完整时明确失败。',
+            '禁止 status、actor、owner、commandId、删除、历史改写或其他动作。completed/canceled 任务只可编辑文本，保持状态和结果；新任务始终 todo。',
+          ].join('\n') })
+        }
+        resultText = await this.#generate(messages, workSignal, run.conversationId, run.kind === 'goal_proposal')
+        if (run.kind === 'goal_proposal') {
+          const context = run.goalId == null ? null : await this.#goalContext(run, workSignal)
+          proposal = parseGoalProposalOutput(resultText, run.goalId ?? null, context)
+          resultText = undefined
+        }
       } catch (error) {
         if (parent.aborted) return { status: 'stopped', runId: run.id }
         if (workSignal.aborted) return { status: 'discarded', runId: run.id }
@@ -342,7 +457,7 @@ export class ChatWorker {
       try {
         await this.#request(`/v2/runs/${run.id}/complete`, workSignal, {
           leaseToken, status: errorText ? 'failed' : 'completed',
-          ...(errorText ? { error: errorText } : { resultText }),
+          ...(errorText ? { error: errorText } : proposal !== undefined ? { proposal } : { resultText }),
         })
       } catch (error) {
         if (error instanceof WorkerError && error.status === 409) return { status: 'discarded', runId: run.id }
@@ -366,6 +481,7 @@ export class ChatWorker {
 
 function safeFailure(error: unknown): string {
   const code = error instanceof WorkerError ? error.code : ''
+  if (code === 'invalid_proposal_json') return '草案格式或内容校验失败，尚未保存，请重新描述后生成。'
   if (code === 'model_timeout') return '模型响应超时，请重新发送消息。'
   if (code === 'context_limit') return '会话上下文超出限制，请缩短消息或新建会话。'
   if (code === 'model_http_error') return '模型服务拒绝请求，请检查云端模型配置后重试。'

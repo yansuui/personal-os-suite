@@ -21,6 +21,9 @@ public protocol POSAPI: Sendable {
     func goalTask(_ session: AuthSession, taskID: String) async throws -> GoalTaskDetail
     func askGoal(_ session: AuthSession, goalID: String, _ request: GoalQuestionRequest) async throws -> SendMessageAck
     func goalContext(_ session: AuthSession, runID: String) async throws -> GoalQuestionContext?
+    func generateGoalProposal(_ session: AuthSession, conversationID: String, _ request: GoalProposalRequest) async throws -> SendMessageAck
+    func goalProposal(_ session: AuthSession, runID: String) async throws -> GoalProposal?
+    func commandGoalProposal(_ session: AuthSession, proposalID: String, _ command: GoalProposalCommand) async throws -> GoalProposalCommandResult
 }
 
 /// 已有聊天实现和测试替身可继续工作；只有显式声明能力后才调用目标接口。
@@ -36,6 +39,9 @@ public extension POSAPI {
     func goalTask(_ session: AuthSession, taskID: String) async throws -> GoalTaskDetail { throw goalsUnavailable() }
     func askGoal(_ session: AuthSession, goalID: String, _ request: GoalQuestionRequest) async throws -> SendMessageAck { throw goalsUnavailable() }
     func goalContext(_ session: AuthSession, runID: String) async throws -> GoalQuestionContext? { throw goalsUnavailable() }
+    func generateGoalProposal(_ session: AuthSession, conversationID: String, _ request: GoalProposalRequest) async throws -> SendMessageAck { throw goalsUnavailable() }
+    func goalProposal(_ session: AuthSession, runID: String) async throws -> GoalProposal? { throw goalsUnavailable() }
+    func commandGoalProposal(_ session: AuthSession, proposalID: String, _ command: GoalProposalCommand) async throws -> GoalProposalCommandResult { throw goalsUnavailable() }
 
     private func goalsUnavailable() -> POSAPIError {
         .server(status: 501, code: "goals_unavailable", message: "当前服务器尚未提供目标能力")

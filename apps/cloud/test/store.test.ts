@@ -554,7 +554,7 @@ test('file databases create parent directories, use WAL and retain their schema 
     assert.equal(inspection.prepare('PRAGMA journal_mode').get()?.journal_mode, 'wal')
     assert.deepEqual(inspection.prepare(`SELECT name FROM sqlite_schema
       WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`).all().map(row => row.name),
-    ['command_receipts', 'conversations', 'devices', 'goal_contexts', 'goals', 'messages', 'progress_entries', 'runs', 'tasks'])
+    ['command_receipts', 'conversations', 'devices', 'goal_contexts', 'goal_proposals', 'goals', 'messages', 'progress_entries', 'runs', 'tasks'])
     assert.deepEqual(inspection.prepare('PRAGMA foreign_key_check').all(), [])
     assert.deepEqual(inspection.prepare('PRAGMA integrity_check').all().map(row => row.integrity_check), ['ok'])
   } finally {

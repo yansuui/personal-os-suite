@@ -5,14 +5,17 @@ import Foundation
 public struct POSCapabilities: Sendable, Codable, Equatable {
     public let goalsTasksVersion: Int?
     public let goalQuestionsVersion: Int?
+    public let goalProposalsVersion: Int?
 
-    public init(goalsTasksVersion: Int? = nil, goalQuestionsVersion: Int? = nil) {
+    public init(goalsTasksVersion: Int? = nil, goalQuestionsVersion: Int? = nil, goalProposalsVersion: Int? = nil) {
         self.goalsTasksVersion = goalsTasksVersion
         self.goalQuestionsVersion = goalQuestionsVersion
+        self.goalProposalsVersion = goalProposalsVersion
     }
 
     public var supportsGoals: Bool { (goalsTasksVersion ?? 0) >= 1 }
     public var supportsGoalQuestions: Bool { supportsGoals && (goalQuestionsVersion ?? 0) >= 1 }
+    public var supportsGoalProposals: Bool { supportsGoals && goalProposalsVersion == 1 }
 }
 
 public enum GoalStatus: String, Sendable, Codable, CaseIterable, Identifiable {

@@ -16,8 +16,14 @@ if (goalQuestionsFlag !== '0' && goalQuestionsFlag !== '1') {
   throw new Error('POS_GOAL_QUESTIONS_ENABLED must be 0 or 1.')
 }
 
+const goalProposalsFlag = process.env.POS_GOAL_PROPOSALS_ENABLED ?? '0'
+if (goalProposalsFlag !== '0' && goalProposalsFlag !== '1') {
+  throw new Error('POS_GOAL_PROPOSALS_ENABLED must be 0 or 1.')
+}
+
 const store = new CloudStore(dbPath)
-const server = createV2Server({ store, adminSecret, model: process.env.POS_MODEL, goalQuestionsEnabled: goalQuestionsFlag === '1' })
+const server = createV2Server({ store, adminSecret, model: process.env.POS_MODEL,
+  goalQuestionsEnabled: goalQuestionsFlag === '1', goalProposalsEnabled: goalProposalsFlag === '1' })
 let stopping = false
 let storeClosed = false
 

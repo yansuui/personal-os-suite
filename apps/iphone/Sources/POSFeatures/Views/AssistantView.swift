@@ -74,10 +74,10 @@ struct AssistantView: View {
                                 Spacer()
                                 if model.associatedGoal?.id == goal.id { Image(systemName: "checkmark") }
                             }
-                        }.disabled(!model.supportsGoalQuestions)
+                        }.disabled(!model.supportsGoalAssociation)
                     }
                     if !model.supportsGoalQuestions {
-                        Text("当前服务器尚未启用目标问答，可清除关联后继续普通聊天。")
+                        Text(model.supportsGoalProposals ? "已启用目标变更草案。普通目标问答尚未启用，可使用“生成草案”或清除关联后普通聊天。" : "当前服务器尚未启用目标问答或草案，可清除关联后继续普通聊天。")
                             .font(.footnote).foregroundStyle(POSTheme.warning)
                     }
                     if model.isLoadingGoals { ProgressView("正在读取目标…") }
@@ -144,7 +144,8 @@ struct AssistantView: View {
                 ForEach(model.currentPendingMessages) { pending in
                     HStack {
                         VStack(alignment: .leading) {
-                            Text(pending.goalID == nil ? "普通聊天" : "目标问答 · 保留原目标").font(.caption).foregroundStyle(POSTheme.secondaryText)
+                            Text(pending.kind == "goal_proposal" ? "生成草案 · 保留原意图" : (pending.goalID == nil ? "普通聊天" : "目标问答 · 保留原目标"))
+                                .font(.caption).foregroundStyle(POSTheme.secondaryText)
                             Text(pending.text).lineLimit(2)
                         }
                         Spacer()
@@ -224,6 +225,13 @@ struct AssistantView: View {
                 Text(record.serverError ?? "生成失败，请重新发送消息。")
                     .font(.caption).foregroundStyle(POSTheme.warning)
             }
+            if record.kind == "goal_proposal", record.status == .completed {
+                NavigationLink { GoalProposalView(model: model, runID: record.id) } label: {
+                    Label("查看变更草案", systemImage: "doc.badge.plus").font(.caption)
+                }
+                Text("草案须在预览页确认后才会保存。")
+                    .font(.caption).foregroundStyle(POSTheme.secondaryText)
+            }
             if record.goalID != nil {
                 if let context = model.goalContexts[record.id] {
                     Text("资料时间：\(POSDate.shortStamp(context.asOf))").font(.caption).foregroundStyle(POSTheme.secondaryText)
@@ -245,7 +253,12 @@ struct AssistantView: View {
         }
         .padding(.horizontal, POSTheme.Spacing.s)
         .accessibilityElement(children: .contain)
-        .task(id: record.id) { if record.goalID != nil { await model.loadGoalContext(record.id) } }
+        .task(id: record.id + record.status.rawValue) {
+            let identity = model.cacheIdentityKey
+            if record.goalID != nil { await model.loadGoalContext(record.id) }
+            guard identity == model.cacheIdentityKey else { return }
+            if record.kind == "goal_proposal", record.status == .completed { await model.loadGoalProposal(record.id) }
+        }
     }
 
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
@@ -263,6 +276,18 @@ struct AssistantView: View {
     private var composer: some View {
         VStack(spacing: 0) {
             Divider()
+            HStack(spacing: POSTheme.Spacing.s) {
+                Button { generateProposal() } label: {
+                    Label("生成草案", systemImage: "doc.badge.plus").font(.footnote)
+                }
+                .disabled(!model.canGenerateGoalProposal || model.selectedConversationID == nil
+                    || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Text(model.supportsGoalProposals ? "先预览，确认后保存" : "服务器尚未启用草案")
+                    .font(.caption).foregroundStyle(POSTheme.secondaryText)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, POSTheme.Spacing.l)
+            .padding(.top, POSTheme.Spacing.s)
 
             HStack(alignment: .bottom, spacing: POSTheme.Spacing.s) {
                 TextField("描述你要做的事…", text: $model.draft, axis: .vertical)
@@ -309,6 +334,14 @@ struct AssistantView: View {
         guard model.phase.isReady, model.selectedConversationID != nil, !model.isSending else { return false }
         if model.associatedGoalID != nil && !model.supportsGoalQuestions { return false }
         return !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func generateProposal() {
+        guard model.canGenerateGoalProposal else { return }
+        let text = model.draft
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        model.draft = ""
+        Task { await model.sendGoalProposal(text) }
     }
 
     private func send() {

@@ -13,7 +13,7 @@ python -B apps/iphone/scripts/test_ios_source.py -v
 python -B apps/iphone/scripts/ios_source.py pack --output ../personal-os-p2a-ios-source.zip
 ```
 
-打包白名单为工程配置、三份 xcconfig、Swift Sources/Tests、Assets 资源、两份冻结契约、本说明及验证脚本。不包含云端/桌面代码、数据库、`.env`、profile、已有 IPA、构建目录或生成的 Info.plist。白名单目录出现非预期类型、符号链接或目录联接时拒绝打包；打包期间输入变化也拒绝输出。未提交和新增的 Swift 文件会被纳入。
+打包白名单为工程配置、三份 xcconfig、Swift Sources/Tests、Assets 资源、三份冻结契约（最小 v2、P2-A 和 P2-B）、本说明及验证脚本。不包含云端/桌面代码、数据库、`.env`、profile、已有 IPA、构建目录或生成的 Info.plist。白名单目录出现非预期类型、符号链接或目录联接时拒绝打包；打包期间输入变化也拒绝输出。未提交和新增的 Swift 文件会被纳入。
 
 ZIP 内 `IOS-SOURCE.json` 记录每个输入文件的相对路径、字节数和 SHA-256，`sourceHash` 由有序记录计算，精确区分换行。它用于一致性核对，**不是数字签名或可信来源认证**。传送源码包时应使用受信任渠道；不要向未知构建服务上传个人源码。
 

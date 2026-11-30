@@ -128,13 +128,13 @@ struct GoalDetailView: View {
                     } else {
                         EmptyStateView(title: "详情尚未同步", message: "连接服务器后刷新，读取此目标的任务和进展。", systemImage: "arrow.clockwise")
                     }
-                    if model.supportsGoalQuestions {
+                    if model.supportsGoalAssociation {
                         Button { Task { await model.chatAboutGoal(goalID) } } label: {
-                            Label("和助手聊这个目标", systemImage: "bubble.left.and.bubble.right")
+                            Label(model.supportsGoalQuestions ? "和助手聊这个目标" : "为这个目标生成变更草案", systemImage: "bubble.left.and.bubble.right")
                                 .frame(maxWidth: .infinity)
                         }.buttonStyle(.borderedProminent).disabled(!model.canEditGoals || model.isCreatingConversation)
                     } else {
-                        Text("服务器启用目标问答后，可从这里把本目标资料关联到聊天。")
+                        Text("服务器启用目标问答或草案后，可从这里把本目标资料关联到聊天。")
                             .font(.footnote).foregroundStyle(POSTheme.secondaryText)
                     }
                 } else {

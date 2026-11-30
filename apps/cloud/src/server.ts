@@ -8,7 +8,8 @@ import {
   publicDevice,
 } from './auth.ts'
 import type { CloudStoreApi, StoreClock } from './store-api.ts'
-import type { GoalStatus, MessageRecord, TaskStatus } from './types.ts'
+import type { GoalProposalDocument, GoalStatus, MessageRecord, TaskStatus } from './types.ts'
+import { ProposalValidationError, validateGoalProposalDocument } from './proposal-validation.ts'
 import { GoalCommandError } from './store-api.ts'
 
 const MAX_BODY_BYTES = 1024 * 1024
@@ -21,6 +22,8 @@ export interface V2ServerOptions {
   model?: string
   /** Explicit rollout gate for goal question creation. Defaults off. */
   goalQuestionsEnabled?: boolean
+  /** Explicit rollout gate for goal proposal creation. Defaults off. */
+  goalProposalsEnabled?: boolean
   now?: StoreClock
 }
 
@@ -41,7 +44,12 @@ function badRequest(message: string): never {
 
 function sendJson(response: ServerResponse, status: number, value: unknown): void {
   if (response.destroyed || response.writableEnded) return
-  const body = JSON.stringify(value, (key, item: unknown) => key === 'goalId' && item === null ? undefined : item)
+  const body = JSON.stringify(value, function (key, item: unknown) {
+    if (key !== 'goalId' || item !== null || !this || typeof this !== 'object') return item
+    const parent = this as Record<string, unknown>
+    const ordinaryRun = 'messageId' in parent && parent.kind == null
+    return ordinaryRun ? undefined : item
+  })
   response.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(body),
@@ -235,7 +243,7 @@ async function pollMessages(
   }
 }
 
-export function createV2Server({ store, adminSecret, model, goalQuestionsEnabled = false, now = () => new Date() }: V2ServerOptions): Server {
+export function createV2Server({ store, adminSecret, model, goalQuestionsEnabled = false, goalProposalsEnabled = false, now = () => new Date() }: V2ServerOptions): Server {
   if (typeof adminSecret !== 'string' || adminSecret.length === 0) {
     throw new TypeError('adminSecret must be a non-empty string.')
   }
@@ -301,9 +309,28 @@ export function createV2Server({ store, adminSecret, model, goalQuestionsEnabled
     }
     if (method === 'GET' && path === '/v2/capabilities') {
       queryFields(url)
-      sendJson(response, 200, { goalsTasksVersion: 1, goalQuestionsVersion: goalQuestionsEnabled ? 1 : 0 })
+      sendJson(response, 200, { goalsTasksVersion: 1, goalQuestionsVersion: goalQuestionsEnabled ? 1 : 0, goalProposalsVersion: goalProposalsEnabled ? 1 : 0 })
       return
     }
+    const goalProposalMatch = path.match(/^\/v2\/conversations\/([^/]*)\/goal-proposals$/)
+    if (goalProposalMatch && method === 'POST') {
+      if (device.role !== 'client') throw new HttpError(403, 'forbidden', 'A client device is required.')
+      if (!goalProposalsEnabled) throw new HttpError(409, 'goal_proposals_disabled', 'Goal proposals are not enabled on this server.')
+      queryFields(url)
+      const conversationId = resourceId(goalProposalMatch[1])
+      if (!store.getConversation(conversationId)) throw new HttpError(404, 'not_found', 'Conversation not found.')
+      const body = await readBody(request)
+      fields(body, ['clientRequestId', 'text', 'goalId'])
+      const rawGoalId = body.goalId
+      const goalId = rawGoalId === undefined || rawGoalId === null ? null : resourceId(requiredString(rawGoalId, 'goalId'))
+      const result = store.appendGoalProposalMessage({
+        conversationId, role: 'user', clientRequestId: requiredString(body.clientRequestId, 'clientRequestId'),
+        text: requiredString(body.text, 'text'), goalId,
+      })
+      sendJson(response, result.created ? 201 : 200, result)
+      return
+    }
+
     if (path === '/v2/goals' && (method === 'GET' || method === 'POST')) {
       if (method === 'GET') {
         queryFields(url, ['status', 'after', 'limit'])
@@ -507,7 +534,7 @@ export function createV2Server({ store, adminSecret, model, goalQuestionsEnabled
       queryFields(url)
       if (device.role !== 'agent') throw new HttpError(403, 'forbidden', 'An agent device is required.')
       const body = await readBody(request, true)
-      fields(body, ['leaseMs', 'goalQuestionsVersion'])
+      fields(body, ['leaseMs', 'goalQuestionsVersion', 'goalProposalsVersion'])
       const leaseMs = body.leaseMs === undefined ? 30_000 : body.leaseMs
       if (typeof leaseMs !== 'number' || !Number.isSafeInteger(leaseMs) || leaseMs <= 0 || leaseMs > 86_400_000) {
         badRequest('leaseMs must be an integer between 1 and 86400000 milliseconds.')
@@ -515,8 +542,12 @@ export function createV2Server({ store, adminSecret, model, goalQuestionsEnabled
       if (body.goalQuestionsVersion !== undefined && body.goalQuestionsVersion !== 1) {
         badRequest('goalQuestionsVersion, when provided, must be 1.')
       }
-      store.requeueExpiredLeases()
-      const lease = store.leaseRun({ leaseMs, goalQuestionsVersion: body.goalQuestionsVersion === 1 ? 1 : 0 })
+      if (body.goalProposalsVersion !== undefined && body.goalProposalsVersion !== 1) {
+         badRequest('goalProposalsVersion, when provided, must be 1.')
+       }
+       store.requeueExpiredLeases()
+      const lease = store.leaseRun({ leaseMs, goalQuestionsVersion: body.goalQuestionsVersion === 1 ? 1 : 0,
+         goalProposalsVersion: body.goalProposalsVersion === 1 ? 1 : 0 })
       sendJson(response, 200, lease ?? { run: null, leaseToken: null })
       return
     }
@@ -529,6 +560,30 @@ export function createV2Server({ store, adminSecret, model, goalQuestionsEnabled
       sendJson(response, 200, { goalContext })
       return
     }
+    const proposalReadMatch = path.match(/^\/v2\/runs\/([^/]*)\/goal-proposal$/)
+    if (proposalReadMatch && method === 'GET') {
+      queryFields(url)
+      const runId = resourceId(proposalReadMatch[1])
+      const run = store.getRun(runId)
+      if (!run) throw new HttpError(404, 'not_found', 'Run not found.')
+      sendJson(response, 200, { proposal: store.getGoalProposalForRun(runId) })
+      return
+    }
+    const proposalCommandMatch = path.match(/^\/v2\/goal-proposals\/([^/]*)\/commands$/)
+    if (proposalCommandMatch && method === 'POST') {
+      if (device.role !== 'client') throw new HttpError(403, 'forbidden', 'A client device is required.')
+      queryFields(url)
+      const body = await readBody(request)
+      fields(body, ['commandId', 'action'])
+      if (body.action !== 'apply' && body.action !== 'dismiss') badRequest('action must be apply or dismiss.')
+      const result = store.commandGoalProposal(resourceId(proposalCommandMatch[1]), {
+        deviceId: device.id, commandId: commandId(body.commandId), action: body.action,
+      })
+      if (!result) throw new HttpError(404, 'not_found', 'Proposal not found.')
+      sendJson(response, 200, { ...result.value, created: result.created })
+      return
+    }
+
     const runMatch = path.match(/^\/v2\/runs\/([^/]*)(?:\/(cancel|complete))?$/)
     if (runMatch && ((method === 'GET' && !runMatch[2]) ||
       (method === 'POST' && (runMatch[2] === 'cancel' || runMatch[2] === 'complete')))) {
@@ -549,16 +604,39 @@ export function createV2Server({ store, adminSecret, model, goalQuestionsEnabled
         sendJson(response, 200, { run })
       } else {
         const body = await readBody(request)
-        fields(body, ['leaseToken', 'status', 'resultText', 'error'])
+        fields(body, ['leaseToken', 'status', 'resultText', 'error', 'proposal'])
         const leaseToken = requiredString(body.leaseToken, 'leaseToken')
         if (body.status !== 'completed' && body.status !== 'failed') {
           badRequest('status must be completed or failed.')
         }
+        const run = store.getRun(runId)!
+        let proposal: GoalProposalDocument | undefined
+        if (body.proposal !== undefined) {
+          if (body.status !== 'completed' || run.kind !== 'goal_proposal') badRequest('proposal is only valid for a completed goal proposal run.')
+          try {
+            const context = run.goalId === null || run.goalId === undefined ? null : store.goalContextForRun(runId)
+            const view = run.goalId === null || run.goalId === undefined ? null : store.getGoalView(run.goalId)
+            proposal = validateGoalProposalDocument(body.proposal, run.goalId ?? null, context, view)
+          } catch (error) {
+            if (error instanceof ProposalValidationError) {
+              const failed = store.completeRun(runId, leaseToken, { status: 'failed',
+                error: '草案格式或内容校验失败，尚未保存，请重新描述后生成。' })
+              if (!failed) throw new HttpError(409, 'conflict', 'Run lease is invalid or the run is no longer running.')
+              badRequest(error.message)
+            }
+            throw error
+          }
+        } else if (run.kind === 'goal_proposal' && body.status === 'completed') {
+          const failed = store.completeRun(runId, leaseToken, { status: 'failed',
+            error: '草案格式或内容校验失败，尚未保存，请重新描述后生成。' })
+          if (!failed) throw new HttpError(409, 'conflict', 'Run lease is invalid or the run is no longer running.')
+          badRequest('A completed goal proposal run requires proposal.')
+        }
         const resultText = optionalText(body.resultText, 'resultText')
         const error = optionalText(body.error, 'error')
-        const run = store.completeRun(runId, leaseToken, { status: body.status, resultText, error })
-        if (!run) throw new HttpError(409, 'conflict', 'Run lease is invalid or the run is no longer running.')
-        sendJson(response, 200, { run })
+        const completed = store.completeRun(runId, leaseToken, { status: body.status, resultText, error, proposal })
+        if (!completed) throw new HttpError(409, 'conflict', 'Run lease is invalid or the run is no longer running.')
+        sendJson(response, 200, { run: completed })
       }
       return
     }
@@ -570,7 +648,9 @@ export function createV2Server({ store, adminSecret, model, goalQuestionsEnabled
       const failure = error instanceof HttpError
         ? error
         : error instanceof GoalCommandError
-          ? new HttpError(409, error.code, error.message)
+          ? error.code === 'goal_not_found'
+            ? new HttpError(404, 'not_found', error.message)
+            : new HttpError(409, error.code, error.message)
           : error instanceof TypeError || error instanceof RangeError
             ? new HttpError(400, 'invalid_request', error.message)
             : new HttpError(500, 'internal_error', 'Internal server error.')

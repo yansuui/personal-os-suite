@@ -6,7 +6,8 @@ const path = require('node:path');
 const root = path.resolve(__dirname, '..');
 const read = name => fs.readFileSync(path.join(root, name), 'utf8').replace(/\r\n/g, '\n');
 const contract = fs.readFileSync(path.resolve(root, '../../packages/contracts/MINIMAL-V2-CONTRACT.md'), 'utf8')
-  + '\n' + fs.readFileSync(path.resolve(root, '../../packages/contracts/PHASE-2-GOALS-TASKS.md'), 'utf8');
+  + '\n' + fs.readFileSync(path.resolve(root, '../../packages/contracts/PHASE-2-GOALS-TASKS.md'), 'utf8')
+  + '\n' + fs.readFileSync(path.resolve(root, '../../packages/contracts/PHASE-2B-GOAL-PROPOSALS.md'), 'utf8');
 const api = read('Sources/POSCore/URLSessionPOSAPI.swift');
 const protocol = read('Sources/POSCore/POSAPI.swift');
 const models = read('Sources/POSCore/Models.swift');
@@ -43,7 +44,7 @@ const method = (source, name, next) => {
 check('HTTP routes match the frozen v2 client contract', () => {
   const routes = [...new Set([...api.matchAll(/"(v\d+\/[^"\n]+)"/g)].map(match => '/' + match[1]
     .replace('\\(conversationID)', ':conversationId').replace('\\(runID)', ':runId')
-    .replace('\\(goalID)', ':goalId').replace('\\(taskID)', ':taskId')))];
+    .replace('\\(goalID)', ':goalId').replace('\\(taskID)', ':taskId').replace('\\(proposalID)', ':proposalId')))];
   // Dynamic helpers compose only these documented subresources.
   for (const [helper, suffix, route] of [
     ['runsPath(runID)', '/cancel', '/v2/runs/:runId/cancel'],
@@ -56,7 +57,7 @@ check('HTTP routes match the frozen v2 client contract', () => {
     assert.ok(routes.includes(route), `missing original chat route: ${route}`);
   }
   for (const route of routes) {
-    assert.ok(contract.includes(route) || contract.includes(route.replace(/:(goalId|taskId|runId)/g, ':id')),
+    assert.ok(contract.includes(route) || contract.includes(route.replace(/:(goalId|taskId|runId|conversationId|proposalId)/g, ':id')),
       `route missing from contract: ${route}`);
   }
   for (const file of sources) assert.ok(!/\bv1\//.test(fs.readFileSync(file, 'utf8')), `${file} still references v1`);
@@ -66,7 +67,7 @@ check('POSAPI only exposes supported client operations', () => {
   assert.deepEqual(methods.sort(),
     ['health', 'pair', 'me', 'createConversation', 'conversations', 'messages', 'sendMessage', 'run', 'cancelRun',
       'capabilities', 'goals', 'goal', 'createGoal', 'updateGoal', 'createGoalTask', 'updateGoalTask',
-      'goalTask', 'askGoal', 'goalContext'].sort());
+      'goalTask', 'askGoal', 'goalContext', 'generateGoalProposal', 'goalProposal', 'commandGoalProposal'].sort());
   assert.ok(!/api\.(tasks|approve|submitVerdict|context|presence|timeline)\(/.test(app + sync));
 });
 check('pair wire shape and credentials are isolated', () => {
