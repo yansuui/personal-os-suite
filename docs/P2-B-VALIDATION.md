@@ -21,8 +21,8 @@
 | 云端类型与定向回归 | `pnpm run typecheck`；`node --test test/goal-proposals.test.ts test/goal-proposal-worker.test.ts`；`pnpm test` | 类型检查通过；草案 29/29、cloud 包兼容回归 121/121 通过 |
 | 手机静态契约 | `node apps/iphone/scripts/validate-minimal-v2.cjs` | 13 组通过；41 份 Swift 源码、17 份 XCTest 源文件、135 个测试方法、52 份字面 JSON 夹具（仅静态校验） |
 | 精确源码包驱动 | `python -B -m unittest discover -s apps/iphone/scripts -p test_ios_source.py` | 13 项，12 通过、1 因 Windows 不支持符号链接权限跳过 |
-| 独立源码审查 | 云端、POSCore、POSFeatures | iPhone 的两个实质缺口已修复并复审；云端最终复审进行中 |
-| macOS XCTest、Release、IPA | 已有 `ios-ipa` Actions 工作流，使用精确提交 | 尚未运行 |
+| 独立源码审查 | 云端、POSCore、POSFeatures | 两端复审完成；iPhone 两个实质缺口已修复，云端未发现可证实的实质问题；未由审查员独立复跑测试 |
+| macOS XCTest、Release、IPA | `ios-ipa` Actions，精确提交 `96aa06e`，run `46364222240` | Swift 编译成功；135 项执行，132 通过，3 条夹具断言失败；Release 未执行。修复后待复验 |
 | 真机、真实模型与生产启用 | 独立的后续发布与验收 | 尚未执行 |
 
 已修正源码审查发现的运行关联问题：状态轮询不能把原回执中明确的无目标关联改为另一目标，亦不能清除原有关联；新增相同关联允许更新状态的回归。
@@ -37,7 +37,13 @@ Windows 无 Xcode。云端定向测试与原生 CI 均需通过，才提供可�
 
 精确 iOS 源码包由[快照工具](../apps/iphone/scripts/ios_source.py)生成，包含三份冻结契约与所有未提交 Swift 输入；不携带数据库、配对凭据或 DSH profile。构建流程见[macOS 驱动说明](P2-A-MACOS-VALIDATION.md)，此工具沿用原入口但新增了 P2-B 契约。每次源码、测试或工程配置变化后都必须重建快照，不能引用旧 sourceHash 证明新版本。
 
-2026-11-30 本轮快照暂存于 `apps/iphone/build/p2b-validation-20261130/ios-source.zip`（80 项输入），`sourceHash=d408bc7a9775afed4fcf3f60abc804e8d5690e5d44f64a2d19f670222c3bba46`，ZIP SHA-256 为 `a4e349caea92c850aba485959a8de6d979e58bf137f99d1eb35679b7e8c94fe7`。源码包只固定输入，不代表 Swift 已运行。
+2026-11-30 首轮快照 `apps/iphone/build/p2b-validation-20261130/ios-source.zip` 对应 `96aa06e`，80 项输入，`sourceHash=d408bc7a9775afed4fcf3f60abc804e8d5690e5d44f64a2d19f670222c3bba46`，ZIP SHA-256 为 `a4e349caea92c850aba485959a8de6d979e58bf137f99d1eb35679b7e8c94fe7`。
+
+[首轮原生 CI](https://github.com/yansuui/personal-os-suite/actions/runs/46364222240) 实际执行 POSCore 78 项（3 条失败断言）、POSFeatures 57 项（全过）。三个失败都来自测试夹具的替换模式多了一个引号，未改动原合法 JSON：非法 dueDate、缺少 baseViewRevision、pending 却带 appliedGoalId。只修正三个模式并新增夹具必须改变原文的断言，不放宽产品校验；此小改已独立复审。
+
+修复后快照 `apps/iphone/build/p2b-validation-20261130/ios-source-r2.zip` 为 80 项输入，`sourceHash=6eb77af26d9f730cd76259157612c8895c834d63ca23c4ab6f33f737d98e6673`，ZIP SHA-256 为 `f36142ea963161aade2c972db03f6dfb3ed0d7ffe853c9b247926583492d6f22`。源码包只固定输入，后续原生通过证据必须绑定这一版或更新后的精确源码。
+
+[云端 CI](https://github.com/yansuui/personal-os-suite/actions/runs/46364220344) 已在 Linux/Node 24 上为 `96aa06e` 完成类型检查及 121/121 回归。CI 日志与状态回执保存在同一本地 build 目录，未推送运行数据。
 
 ## 后续启用与回滚顺序
 

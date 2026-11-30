@@ -34,10 +34,13 @@ final class GoalProposalContractTests: XCTestCase {
             Wire.newProposal.replacingOccurrences(of: #""summary":"建议""#, with: #""summary":"建议","extra":true"#),
             Wire.newProposal.replacingOccurrences(of: #""description":null,"successCriteria""#, with: #""successCriteria""#),
             Wire.newProposal.replacingOccurrences(of: #""action":"create""#, with: #""action":"delete""#),
-            Wire.newProposal.replacingOccurrences(of: #""dueDate":null""#, with: #""dueDate":"2027-02-29""#),
+            Wire.newProposal.replacingOccurrences(of: #""dueDate":null"#, with: #""dueDate":"2027-02-29""#),
             Wire.updateProposal.replacingOccurrences(of: #""taskId":"task-1""#, with: #""taskId":"task/1""#)
         ]
-        for json in invalid { XCTAssertThrowsError(try Fixtures.decode(GoalProposal.self, from: json)) }
+        for (index, json) in invalid.enumerated() {
+            XCTAssertNotEqual(json, index == 4 ? Wire.updateProposal : Wire.newProposal, "非法夹具 \(index) 必须改变原文")
+            XCTAssertThrowsError(try Fixtures.decode(GoalProposal.self, from: json), "非法夹具 \(index)")
+        }
     }
 
     func testStrictDocumentRejectsInvalidShapeLimitsAndEmptyChanges() throws {
@@ -63,9 +66,11 @@ final class GoalProposalContractTests: XCTestCase {
     }
 
     func testProposalRequiresVersionForExistingGoalAndAppliedGoalMarker() {
-        let missingRevision = Wire.updateProposal.replacingOccurrences(of: #""baseViewRevision":7""#, with: #""baseViewRevision":null"#)
+        let missingRevision = Wire.updateProposal.replacingOccurrences(of: #""baseViewRevision":7"#, with: #""baseViewRevision":null"#)
+        XCTAssertNotEqual(missingRevision, Wire.updateProposal, "缺版本夹具必须改变原始合法 JSON")
         XCTAssertThrowsError(try Fixtures.decode(GoalProposal.self, from: missingRevision))
-        let pendingAppliedID = Wire.newProposal.replacingOccurrences(of: #""appliedGoalId":null""#, with: #""appliedGoalId":"goal-1""#)
+        let pendingAppliedID = Wire.newProposal.replacingOccurrences(of: #""appliedGoalId":null"#, with: #""appliedGoalId":"goal-1""#)
+        XCTAssertNotEqual(pendingAppliedID, Wire.newProposal, "非法终态夹具必须改变原始合法 JSON")
         XCTAssertThrowsError(try Fixtures.decode(GoalProposal.self, from: pendingAppliedID))
         let createUpdate = Wire.newProposal.replacingOccurrences(of: #""action":"create""#, with: #""action":"update","taskId":"task-1""#)
         XCTAssertThrowsError(try Fixtures.decode(GoalProposal.self, from: createUpdate))
