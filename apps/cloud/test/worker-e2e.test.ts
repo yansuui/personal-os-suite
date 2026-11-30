@@ -299,6 +299,18 @@ function responsesAnswer(response: ServerResponse, text: string, status = 'compl
   ] }))
 }
 
+function responsesSse(response: ServerResponse, payload: string, chunkBytes = 7): void {
+  response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+  void (async () => {
+    const bytes = Buffer.from(payload, 'utf8')
+    for (let offset = 0; offset < bytes.length; offset += chunkBytes) {
+      response.write(bytes.subarray(offset, offset + chunkBytes))
+      await new Promise((resolve) => setTimeout(resolve, 1))
+    }
+    response.end()
+  })()
+}
+
 test('Responses generates real HTTP/SQLite replies with stable cache key and prior context', async (t) => {
   const f = await fixture(t, (body, response) => {
     assert.equal(body.stream, false)
@@ -323,6 +335,87 @@ test('Responses generates real HTTP/SQLite replies with stable cache key and pri
   const timeline = (await f.messages()).data.messages
   assert.deepEqual(timeline.map((m: { seq: number }) => m.seq), [1, 2, 3, 4])
   assert.equal(JSON.stringify(timeline).includes('private reasoning'), false)
+})
+
+test('Responses SSE stores only the completed payload across arbitrary UTF-8 and CRLF chunk boundaries', async (t) => {
+  const f = await fixture(t, (body, response, request) => {
+    assert.equal(body.stream, true)
+    assert.equal(request.headers.accept, 'text/event-stream')
+    const completed = { type: 'response.completed', response: { status: 'completed', output: [
+      { type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: '最终答复 ✓' }] },
+    ] } }
+    responsesSse(response, [
+      ': keepalive\r\n\r\n',
+      'event: response.output_text.delta\r\ndata: {"type":"response.output_text.delta","delta":"PARTIAL_MUST_NOT_SAVE"}\r\n\r\n',
+      'event: response.completed\r\n',
+      `data: ${JSON.stringify(completed)}\r\n\r\n`,
+      'data: [DONE]\r\n\r\n',
+    ].join(''))
+  }, undefined, 'responses')
+  const sent = await f.send('stream a response')
+  assert.equal((await f.execute(f.worker({ responsesSse: true }))).status, 'completed')
+  assert.equal(f.requests[0].stream, true)
+  const messages = (await f.messages()).data.messages
+  assert.deepEqual(messages.map((message: { role: string; text: string }) => [message.role, message.text]), [
+    ['user', 'stream a response'], ['assistant', '最终答复 ✓'],
+  ])
+  assert.equal((await f.run(sent.data.run.id)).data.run.status, 'completed')
+})
+
+test('Responses SSE accepts a completed frame terminated with lone CR at EOF', async (t) => {
+  const f = await fixture(t, (_body, response) => {
+    const completed = { type: 'response.completed', response: { status: 'completed', output: [
+      { type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'CR终止答复' }] },
+    ] } }
+    responsesSse(response, `event: response.completed\rdata: ${JSON.stringify(completed)}\r\r`, 1)
+  }, undefined, 'responses')
+  await f.send('lone CR response')
+  assert.equal((await f.execute(f.worker({ responsesSse: true }))).status, 'completed')
+  assert.deepEqual((await f.messages()).data.messages.map((message: { role: string; text: string }) => [message.role, message.text]), [
+    ['user', 'lone CR response'], ['assistant', 'CR终止答复'],
+  ])
+})
+
+test('Responses SSE cancels a non-event-stream response body before failing', async (t) => {
+  const closed = deferred<void>()
+  const f = await fixture(t, (_body, response) => {
+    response.once('close', () => closed.resolve())
+    response.writeHead(200, { 'content-type': 'application/json' })
+    response.write('{"status":"open"')
+  }, undefined, 'responses')
+  await f.send('wrong content type')
+  assert.equal((await f.execute(f.worker({ responsesSse: true }))).status, 'failed')
+  await bounded(closed.promise)
+  assert.equal((await f.messages()).data.messages.length, 1)
+})
+
+test('Responses SSE rejects deltas, error/incomplete events, and unterminated completion without saving partial text', async (t) => {
+  const cases = [
+    ['delta-only', 'event: response.output_text.delta\r\ndata: {"delta":"partial secret"}\r\n\r\n'],
+    ['incomplete', 'event: response.incomplete\r\ndata: {"type":"response.incomplete"}\r\n\r\n'],
+    ['error', 'event: error\r\ndata: {"message":"private provider error"}\r\n\r\n'],
+    ['unterminated-completion', `event: response.completed\r\ndata: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed', output: [
+      { type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'partial secret' }] },
+    ] } })}\r\n`],
+  ] as const
+  for (const [name, payload] of cases) {
+    const f = await fixture(t, (body, response) => {
+      assert.equal(body.stream, true, name)
+      responsesSse(response, payload)
+    }, undefined, 'responses')
+    await f.send(`reject ${name}`)
+    assert.equal((await f.execute(f.worker({ responsesSse: true }))).status, 'failed', name)
+    const messages = (await f.messages()).data.messages
+    assert.equal(messages.length, 1, name)
+    assert.equal(JSON.stringify(messages).includes('partial secret'), false, name)
+  }
+})
+
+test('Responses SSE enforces the one-megabyte response budget', async (t) => {
+  const f = await fixture(t, (_body, response) => responsesSse(response, `data: ${'x'.repeat(1024 * 1024 + 1)}`, 2 * 1024 * 1024), undefined, 'responses')
+  await f.send('oversized stream')
+  assert.equal((await f.execute(f.worker({ responsesSse: true }))).status, 'failed')
+  assert.equal((await f.messages()).data.messages.length, 1)
 })
 
 test('Responses rejects incomplete or refused output without adding an assistant message', async (t) => {
@@ -522,15 +615,17 @@ test('a recovered goal run keeps its original snapshot after business changes an
   assert.deepEqual((await f.messages()).data.messages.map((message: { text: string }) => message.text), ['Review this goal', 'recovered goal reply'])
 })
 
-test('Responses cancellation aborts upstream HTTP without a late reply', async (t) => {
+test('Responses SSE cancellation aborts upstream HTTP without a late reply', async (t) => {
   const started = deferred<void>()
   const disconnected = deferred<void>()
   const f = await fixture(t, (_body, response) => {
     response.once('close', () => disconnected.resolve())
+    response.writeHead(200, { 'content-type': 'text/event-stream' })
+    response.write('event: response.output_text.delta\r\ndata: {"delta":"must never save"}\r\n\r\n')
     started.resolve()
   }, undefined, 'responses')
   const sent = await f.send('cancel responses')
-  const work = f.execute(f.worker())
+  const work = f.execute(f.worker({ responsesSse: true }))
   await bounded(started.promise)
   await f.cancel(sent.data.run.id)
   await bounded(work)

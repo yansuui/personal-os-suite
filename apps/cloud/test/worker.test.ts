@@ -48,8 +48,14 @@ test('environment selects the model protocol explicitly and rejects unknown valu
   const env = { POS_API_BASE_URL: baseConfig.apiBaseUrl, POS_AGENT_TOKEN: baseConfig.agentToken,
     POS_MODEL_ENDPOINT: baseConfig.modelEndpoint, POS_MODEL: baseConfig.model }
   assert.equal(configFromEnvironment(env).modelApi, 'chat-completions')
+  assert.equal(configFromEnvironment(env).responsesSse, false)
   assert.equal(configFromEnvironment({ ...env, POS_MODEL_API: 'responses' }).modelApi, 'responses')
+  const sseEnv = { ...env, POS_MODEL_API: 'responses', POS_MODEL_RESPONSES_SSE: '1' }
+  assert.equal(configFromEnvironment(sseEnv).responsesSse, true)
+  assert.equal(configFromEnvironment({ ...sseEnv, POS_MODEL_RESPONSES_SSE: '0' }).responsesSse, false)
   workerError(() => configFromEnvironment({ ...env, POS_MODEL_API: 'unknown' }), 'invalid_config')
+  workerError(() => configFromEnvironment({ ...env, POS_MODEL_RESPONSES_SSE: 'true' }), 'invalid_config')
+  workerError(() => configFromEnvironment({ ...env, POS_MODEL_RESPONSES_SSE: '1' }), 'invalid_config')
 })
 
 test('completion can use its reserved lease budget after context and model generation', async (t) => {

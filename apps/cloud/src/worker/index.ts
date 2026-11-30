@@ -7,6 +7,7 @@ export interface WorkerConfig {
   modelEndpoint: string
   model: string
   modelApi?: 'chat-completions' | 'responses'
+  responsesSse?: boolean
   apiKey?: string
   leaseMs: number
   requestTimeoutMs: number
@@ -55,6 +56,8 @@ export function validateWorkerConfig(config: WorkerConfig): void {
   url(config.apiBaseUrl)
   url(config.modelEndpoint)
   if (config.modelApi !== undefined && !['chat-completions', 'responses'].includes(config.modelApi)) throw new WorkerError('invalid_config')
+  if (config.responsesSse !== undefined && typeof config.responsesSse !== 'boolean') throw new WorkerError('invalid_config')
+  if (config.responsesSse === true && config.modelApi !== 'responses') throw new WorkerError('invalid_config')
   if (!config.agentToken || /\s/.test(config.agentToken) || !config.model?.trim() ||
       (config.apiKey !== undefined && (!config.apiKey || /[\r\n]/.test(config.apiKey)))) throw new WorkerError('invalid_config')
   integer(config.leaseMs, 1_000, 86_400_000)
@@ -203,6 +206,81 @@ async function json(response: Response, limit: number, signal: AbortSignal): Pro
   }
 }
 
+/** Reads an SSE response but exposes only the complete response payload to existing validation. */
+async function responsesCompleted(response: Response, limit: number, signal: AbortSignal): Promise<Record<string, unknown>> {
+  const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
+  if (contentType !== 'text/event-stream') {
+    try { await response.body?.cancel() } catch { /* Preserve the validation failure. */ }
+    throw new WorkerError('invalid_model_response')
+  }
+  const reader = response.body?.getReader()
+  if (!reader) throw new WorkerError('invalid_model_response')
+  const decoder = new TextDecoder('utf-8', { fatal: true })
+  let total = 0
+  let buffer = ''
+  let eventName = ''
+  let dataLines: string[] = []
+  const onAbort = () => { void reader.cancel().catch(() => {}) }
+  const dispatch = (): Record<string, unknown> | undefined => {
+    const name = eventName
+    const data = dataLines.join('\n')
+    eventName = ''
+    dataLines = []
+    if (name === 'response.incomplete' || name === 'response.failed' || name === 'error') {
+      throw new WorkerError('invalid_model_response')
+    }
+    if (name !== 'response.completed') return undefined
+    let parsed: unknown
+    try { parsed = JSON.parse(data) } catch { throw new WorkerError('invalid_model_response') }
+    const envelope = object(parsed)
+    if (envelope.type !== 'response.completed') throw new WorkerError('invalid_model_response')
+    return object(envelope.response)
+  }
+  const consumeLines = (allowTrailingCr = false): Record<string, unknown> | undefined => {
+    for (;;) {
+      const end = buffer.search(/[\r\n]/)
+      if (end < 0 || (buffer[end] === '\r' && end === buffer.length - 1 && !allowTrailingCr)) return undefined
+      const line = buffer.slice(0, end)
+      const separatorLength = buffer[end] === '\r' && buffer[end + 1] === '\n' ? 2 : 1
+      buffer = buffer.slice(end + separatorLength)
+      if (line === '') {
+        const completed = dispatch()
+        if (completed !== undefined) return completed
+        continue
+      }
+      if (line.startsWith(':')) continue
+      const colon = line.indexOf(':')
+      const field = colon < 0 ? line : line.slice(0, colon)
+      const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '')
+      if (field === 'event') eventName = value
+      else if (field === 'data') dataLines.push(value)
+    }
+  }
+  signal.addEventListener('abort', onAbort, { once: true })
+  try {
+    for (;;) {
+      signal.throwIfAborted()
+      const { value, done } = await reader.read()
+      signal.throwIfAborted()
+      if (done) break
+      total += value.byteLength
+      if (total > limit) throw new WorkerError('response_too_large')
+      try { buffer += decoder.decode(value, { stream: true }) }
+      catch { throw new WorkerError('invalid_model_response') }
+      const completed = consumeLines()
+      if (completed !== undefined) return completed
+    }
+    try { decoder.decode() } catch { throw new WorkerError('invalid_model_response') }
+    const completed = consumeLines(true)
+    if (completed !== undefined) return completed
+    throw new WorkerError('invalid_model_response')
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+    try { await reader.cancel() } catch { /* Aborted streams need no further cleanup. */ }
+    reader.releaseLock()
+  }
+}
+
 export class ChatWorker {
   readonly config: WorkerConfig
   readonly #fetch: FetchLike
@@ -317,14 +395,15 @@ export class ChatWorker {
   async #generate(messages: ChatTurn[], signal: AbortSignal, conversationId: string, proposal = false): Promise<string> {
     const modelSignal = AbortSignal.any([signal, AbortSignal.timeout(this.config.modelTimeoutMs)])
     const responses = this.config.modelApi === 'responses'
+    const responsesSse = responses && this.config.responsesSse === true
     const body = responses
-      ? { model: this.config.model, input: messages, stream: false, store: false,
+      ? { model: this.config.model, input: messages, stream: responsesSse, store: false,
         prompt_cache_key: `personal-os-v2-${conversationId}`, max_output_tokens: this.config.maxOutputTokens }
       : { model: this.config.model, messages, stream: false, max_tokens: this.config.maxOutputTokens }
     try {
       const response = await this.#fetch(this.config.modelEndpoint, {
         method: 'POST',
-        headers: { accept: 'application/json', 'content-type': 'application/json',
+        headers: { accept: responsesSse ? 'text/event-stream' : 'application/json', 'content-type': 'application/json',
           ...(this.config.apiKey ? { authorization: `Bearer ${this.config.apiKey}` } : {}) },
         body: JSON.stringify(body),
         redirect: 'error', signal: modelSignal,
@@ -333,7 +412,9 @@ export class ChatWorker {
         await response.body?.cancel()
         throw new WorkerError('model_http_error', response.status)
       }
-      const result = object(await json(response, 1024 * 1024, modelSignal))
+      const result = object(responsesSse
+        ? await responsesCompleted(response, 1024 * 1024, modelSignal)
+        : await json(response, 1024 * 1024, modelSignal))
       let content: unknown
       if (responses) {
         if (result.status !== 'completed' || !Array.isArray(result.output)) throw new WorkerError('invalid_model_response')
