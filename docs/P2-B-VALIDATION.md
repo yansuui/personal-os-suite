@@ -13,7 +13,7 @@
 
 ## 本地与原生验证
 
-本轮结果将在实际执行后登记。Windows 静态检查不代表 Swift 编译或 XCTest 运行。
+本阶段实现、本地回归、独立审查与原生构建已完成，状态为 `READY_FOR_LOCAL_INSTALL`。以下只登记实际执行的结果；生产启用、设备安装与真机验收仍未执行。
 
 | 层级 | 命令或证据 | 状态 |
 | --- | --- | --- |
@@ -22,7 +22,7 @@
 | 手机静态契约 | `node apps/iphone/scripts/validate-minimal-v2.cjs` | 13 组通过；41 份 Swift 源码、17 份 XCTest 源文件、135 个测试方法、52 份字面 JSON 夹具（仅静态校验） |
 | 精确源码包驱动 | `python -B -m unittest discover -s apps/iphone/scripts -p test_ios_source.py` | 13 项，12 通过、1 因 Windows 不支持符号链接权限跳过 |
 | 独立源码审查 | 云端、POSCore、POSFeatures | 两端复审完成；iPhone 两个实质缺口已修复，云端未发现可证实的实质问题；未由审查员独立复跑测试 |
-| macOS XCTest、Release、IPA | `ios-ipa` Actions，精确提交 `96aa06e`，run `46364222240` | Swift 编译成功；135 项执行，132 通过，3 条夹具断言失败；Release 未执行。修复后待复验 |
+| macOS XCTest、Release、IPA | `ios-ipa` Actions，精确提交 `85a115a9c6a41047674d10af9d1465b59c087d1a`，run `46367576853` | Xcode 16.4 / iPhone 16 模拟器：POSCore 78/78、POSFeatures 57/57，通过；无签名 iPhoneOS Release 和 IPA 打包通过 |
 | 真机、真实模型与生产启用 | 独立的后续发布与验收 | 尚未执行 |
 
 已修正源码审查发现的运行关联问题：状态轮询不能把原回执中明确的无目标关联改为另一目标，亦不能清除原有关联；新增相同关联允许更新状态的回归。
@@ -41,9 +41,15 @@ Windows 无 Xcode。云端定向测试与原生 CI 均需通过，才提供可�
 
 [首轮原生 CI](https://github.com/yansuui/personal-os-suite/actions/runs/46364222240) 实际执行 POSCore 78 项（3 条失败断言）、POSFeatures 57 项（全过）。三个失败都来自测试夹具的替换模式多了一个引号，未改动原合法 JSON：非法 dueDate、缺少 baseViewRevision、pending 却带 appliedGoalId。只修正三个模式并新增夹具必须改变原文的断言，不放宽产品校验；此小改已独立复审。
 
-修复后快照 `apps/iphone/build/p2b-validation-20261130/ios-source-r2.zip` 为 80 项输入，`sourceHash=6eb77af26d9f730cd76259157612c8895c834d63ca23c4ab6f33f737d98e6673`，ZIP SHA-256 为 `f36142ea963161aade2c972db03f6dfb3ed0d7ffe853c9b247926583492d6f22`。源码包只固定输入，后续原生通过证据必须绑定这一版或更新后的精确源码。
+修复后快照 [ios-source-r2.zip](../apps/iphone/build/p2b-validation-20261130/ios-source-r2.zip) 为 80 项输入，`sourceHash=6eb77af26d9f730cd76259157612c8895c834d63ca23c4ab6f33f737d98e6673`，ZIP SHA-256 为 `f36142ea963161aade2c972db03f6dfb3ed0d7ffe853c9b247926583492d6f22`。已在修复提交上重新计算并核对相同 sourceHash。
 
-[云端 CI](https://github.com/yansuui/personal-os-suite/actions/runs/46364220344) 已在 Linux/Node 24 上为 `96aa06e` 完成类型检查及 121/121 回归。CI 日志与状态回执保存在同一本地 build 目录，未推送运行数据。
+[第二轮原生 CI](https://github.com/yansuui/personal-os-suite/actions/runs/46367576853) 对精确提交 `85a115a9c6a41047674d10af9d1465b59c087d1a` 完成 135/135 XCTest、无签名 iPhoneOS Release、IPA 打包与 artifact 上传。完整[原生日志](../apps/iphone/build/p2b-validation-20261130/ios-ci-r2.log)含 `TEST SUCCEEDED` 和 `BUILD SUCCEEDED`；[运行状态回执](../apps/iphone/build/p2b-validation-20261130/ios-ci-r2.json)记录同一提交及各步骤成功状态。既有工作流仅上传 IPA，xcresult 未作为独立 artifact 取回。
+
+交付 [POSApp-unsigned.ipa](../apps/iphone/build/p2b-validation-20261130/ipa-r2/POSApp-unsigned.ipa)：`com.personalos.ios`，版本 `0.1.0 (6)`，1,451,573 字节，SHA-256 `f66a6b933aef719906a0e9c192fd76bbb31f5cc35b987f4817ee3e920b92c1c0`。Windows 已分别用技能验包工具与仓库 `inspect_ipa` 核验 ZIP 完整性、arm64 Mach-O 主程序、两个内嵌框架、应用 ID 和版本；结果见[验包回执](../apps/iphone/build/p2b-validation-20261130/ipa-r2/ipa-verification.json)。状态为 `READY_FOR_LOCAL_INSTALL`，未打开 Sideloadly、签名或安装。IPA 沿用已有生产 API 地址，但本轮未部署或启用 P2-B；生产未启用时客户端会保持草案入口不可用。
+
+[云端 CI](https://github.com/yansuui/personal-os-suite/actions/runs/46364220344) 已在 Linux/Node 24 上为 `96aa06e` 完成类型检查及 121/121 回归。后续 `85a115a` 只修正 iPhone 测试夹具与文档，没有云端源码差异。CI 日志与状态回执保存在同一本地 build 目录，未推送运行数据。
+
+字段限制沿用 P2-A 实际规则：标题非空，nullable 文本允许空串；P2-A 没有额外的单字段长度上限，本阶段未自行新增。P2-B 的整体 JSON 16000 字符、summary 500 字符、最多 10 项变更和每目标 100 条任务上限仍严格执行。
 
 ## 后续启用与回滚顺序
 

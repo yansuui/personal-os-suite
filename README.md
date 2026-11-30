@@ -3,7 +3,7 @@
 个人助手的独立仓库：**云端服务 / DSH 桌面插件 / iPhone 原生客户端**共用一套协议，
 与旧的 `dsh-plugins/dsh-personal-os` 插件仓库**完全隔离**（旧仓库不再承接新功能）。
 
-> 当前状态：P2-A 目标、任务和目标问答已由用户确认核心真机流程通过；本分支正在补齐 P2-B 变更草案、确认事务和恢复流程。
+> 当前状态：P2-A 已由用户确认核心真机流程通过；P2-B 变更草案、确认事务和恢复流程已完成实现、独立审查及原生构建，提供 iPhone `0.1.0 (6)` 无签名 IPA。P2-B 尚未部署或真机验收。
 > P2-B 规则见[冻结契约](packages/contracts/PHASE-2B-GOAL-PROPOSALS.md)，实际测试、构建与尚未执行的边界见[验证记录](docs/P2-B-VALIDATION.md)。
 
 ## 目录
@@ -12,10 +12,10 @@
 .
 ├── apps/
 │   ├── iphone/        原生客户端（SwiftUI + XcodeGen，Windows 上可开发）
-│   ├── cloud/         云端服务（占位，未开始）
+│   ├── cloud/         v2 API、SQLite、模型 worker 与隔离回归
 │   └── dsh-plugin/    DSH 插件（占位，旧实现待迁入）
 ├── packages/
-│   └── contracts/     三端共享协议（占位，待冻结）
+│   └── contracts/     最小 v2、P2-A 与 P2-B 冻结契约
 └── .github/workflows/ CI：测试 + 无签名 IPA
 ```
 
